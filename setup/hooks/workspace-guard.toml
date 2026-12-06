@@ -1,0 +1,17 @@
+id          = "workspace-guard"
+description = "Small git guard: blocks a force push (-f, --force, --force-with-lease, \"+\" refspec) and a git commit or git push aimed directly at main or master. Nothing else: add your own conventions in impl/workspace-guard.mjs."
+event       = "pre-tool"
+match       = ["shell"]
+impl        = "impl/workspace-guard.mjs"
+contract    = "block-on-exit-2"
+# Claude Code only. The two other targets are left out because what this guard needs there is
+# not proven: (1) the payload shape, i.e. that a shell command reaches the hook body in a
+# `command` field. On opencode the emitted wrapper only forwards a file path, so a shell command
+# never reaches the hook; on pi the wrapper forwards the raw tool input but its shape is not
+# pinned by any test. (2) the exit-2 semantics: the tests only pin the shape of the emitted
+# wrappers, not what a real harness does with the verdict (opencode turns it into a thrown error,
+# pi into a block result on tool calls only). See the `@jbr589/magcc` documentation for what each
+# target does with a hook.
+# Loss, stated in the README: on opencode and pi, force pushes and direct pushes to main are
+# not guarded by this hook. Widen `targets` only after proving payload and block semantics.
+targets     = ["claude-code"]

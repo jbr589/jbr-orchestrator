@@ -1,0 +1,17 @@
+# Generated from the list of emitted outputs (magcc build) — do not edit by hand.
+#
+# Cross-platform zero-drift parity: `check` compares generated outputs BYTE
+# FOR BYTE. Without this neutralisation, a Windows checkout (`core.autocrlf=true`,
+# the Git for Windows default) materialises them as CRLF and `check` reports a
+# permanent drift on a diff invisible to the eye.
+#
+# `-text` (no conversion) rather than `text eol=lf`: equivalent on text,
+# but `eol=lf` corrupts a binary containing `0D 0A` — and the scope below
+# covers whole ROOTS. Scope: the outputs of THIS build, nothing more.
+
+.claude/** -text
+.opencode/** -text
+.pi/** -text
+.gitattributes -text
+AGENTS.md -text
+CLAUDE.md -text

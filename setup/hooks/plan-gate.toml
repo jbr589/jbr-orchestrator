@@ -1,0 +1,17 @@
+id          = "plan-gate"
+description = "Blocks writing docs/plans/plan-*.md unless /plan-action or /plan-run was invoked in the last 30 minutes, which forces plan drafting and plan execution through those commands. The block message names the escape hatch."
+event       = "pre-tool"
+# Edit is covered as well as Write: a gate that only watches Write is bypassed by an edit.
+match       = ["write", "edit"]
+impl        = "impl/plan-gate.mjs"
+contract    = "block-on-exit-2"
+# Real runtime coupling the compiler cannot see: plan-gate only unlocks through the marker
+# dropped by plan-prompt-detect (user prompt) or plan-skill-detect (skill tool). Declared with
+# `requires`: a plan-gate emitted without them would block every plan write with no way out.
+# The reverse (a detector without the gate) is harmless and is not declared.
+requires    = ["hook:plan-prompt-detect", "hook:plan-skill-detect"]
+# Claude Code only, for the whole chain, on purpose. plan-skill-detect matches the `Skill` tool,
+# which exists in Claude Code and has no counterpart in the other two targets; emitting the gate
+# there without a detector that can arm it would block plan writes with no way out. The loss is
+# stated in the README: on the other targets, the plan discipline rests on the commands alone.
+targets     = ["claude-code"]

@@ -1,0 +1,176 @@
+# jbr-orchestrator
+
+A multi-agent orchestration setup, written once in `setup/` and compiled by
+[`@jbr589/magcc`](https://www.npmjs.com/package/@jbr589/magcc) 0.1.0 for Claude Code, opencode and
+pi.
+
+Everything in this repository is in English. This is a mirror repository: contributions are
+reviewed and ported by hand.
+
+## Why
+
+Most "agent setups" are a folder of prompts tied to one tool. This one is a worked example of the
+opposite: seven role-typed agents, three commands, five always-loaded guardrails and a handful of
+guard hooks, defined in one neutral source and compiled to each target, with the losses of each
+target stated instead of hidden. It shows that `magcc` can produce a real orchestrator, not only a
+toy.
+
+## Fork it
+
+A setup is personal; this one is the author's own setup, rewritten to be generic. Do not expect it
+to fit your way of working as it is. Fork it, rename the agents, change the tiers, rewrite the
+guardrails and the hooks, and point `setup/model-policy.toml` at the models you actually use. The
+model ids in that file were recorded on 2026-12-06 and will age: check them against what your
+harness exposes. The opencode output is compiled on `github-copilot` ids and the pi output on
+`deepseek` ids (see Requirements): change the ids of those tiers if you use other models.
+
+## What is inside
+
+| Part | Content |
+|---|---|
+| Agents (7) | `architect`, `planner` (tier deep); `engineer`, `reviewer`, `test` (tier standard); `scout`, `editor` (tier fast) |
+| Commands (3) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/idea` (capture a raw idea) |
+| Guardrails (5) | explicit delegation cap, explicit git target, Node hook bodies, zero drift, sub-agent budget |
+| Hooks (5) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard` |
+| Script | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level (no dependency) |
+| Doc | `docs/plan-format.md`: the format of a plan |
+| Model policy | `setup/model-policy.toml`: the only file that names real models |
+
+## Requirements
+
+Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.1.0); nothing else
+is installed.
+
+To actually use the compiled outputs you also need accounts for the providers they are wired to:
+opencode is compiled against the `github-copilot` provider (the ids of `[tiers.github-copilot]`
+in `setup/model-policy.toml`), so it needs a GitHub Copilot account, or you change that tier's
+ids; pi is wired to `deepseek` (see the pi section). The policy's `default_provider` is not what
+selects the opencode or pi provider: the compiler fixes those two per target, and
+`default_provider` only drives the default reasoning effort.
+
+## Quick start
+
+```sh
+git clone https://github.com/jbr589/jbr-orchestrator.git
+cd jbr-orchestrator
+npm ci
+npx magcc build
+npx magcc check
+```
+
+`build` regenerates the outputs from `setup/`; `check` regenerates them in memory and fails if
+they differ from what is committed (zero drift). `npm run check` runs `magcc check` followed by
+the Node test runner.
+
+Then open the project in one of the three harnesses and start with a command, for example
+`/plan-action add rate limiting to the export endpoint`, followed by `/plan-run` on the plan it
+wrote.
+
+## Layout
+
+```text
+setup/                 the source: edit this
+  agents/              one file per agent (tier, capabilities, access, instructions)
+  commands/            one file per command
+  hooks/               hook descriptors (*.toml) and their Node bodies (impl/)
+  memory/guardrails/   the always-loaded rules
+  model-policy.toml    tier -> model per provider
+scripts/plan-graph.mjs plan graph validator
+docs/plan-format.md    plan format
+.claude/  .opencode/  .pi/  AGENTS.md  CLAUDE.md  .gitattributes
+                       generated outputs: never edit by hand, regenerate with `npx magcc build`
+```
+
+Edit `setup/`, run `npx magcc build`, commit both. Editing a generated file by hand is caught by
+`npx magcc check`.
+
+## What each target loses
+
+Taken from the `WARN` lines printed by `npx magcc build` on this setup, and from the
+`targets` line of each hook descriptor. A "no" is a real loss on that target.
+
+| Feature | Claude Code | opencode | pi | Evidence |
+|---|---|---|---|---|
+| The five guard hooks | yes | no | no | `targets = ["claude-code"]` in each of the five descriptors. The build prints no WARN for this loss: it comes from the descriptors, not from a compiler limit. |
+| Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
+| Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
+| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action` and `plan-run`; pi "carries tier/effort with no equivalent in a prompt template". |
+| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `plan-action`, `plan-run` (a pi command is a plain prompt template). |
+| Tool allowlist on `/idea` (read and write only) | yes | no | no | WARN: opencode "cannot express capabilities" for `idea`; pi WARN for `idea`. |
+| Tier `deep` as a distinct model | yes | no | no | WARN: `deep` unavailable for `github-copilot` (opencode, three entities) and for `deepseek` (pi, `architect` and `planner`): both fall back to `standard`. |
+| Default value of the `mode` argument of `/plan-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
+| Read-only tool allowlist on `reviewer` and `scout` (read, search, shell) | yes | partial | yes | No write or edit tools; the shell is kept for observation, so read-only is not absolute. Claude Code emits `tools: Read, Grep, Glob, Bash` and pi `tools: read, grep, find, bash`. opencode emits `permission: write: deny, edit: deny` but WARN: opencode "cannot express capabilities" for `reviewer` and `scout`, so the rest of the allowlist is not enforced there. |
+
+What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the three commands,
+and the five guardrails (loaded through `CLAUDE.md`, `AGENTS.md` and `.pi/APPEND_SYSTEM.md`).
+
+What the table means in practice:
+
+- **`test` can write outside `test/**` on Claude Code and pi.** The per-agent path scope is
+  dropped there (see the table), so the agent keeps the write and edit tools of a normal agent;
+  only its instructions keep it under `test/**`. On opencode the scope is enforced by `permission`
+  blocks.
+- **Without the hooks, the discipline rests on the text.** On opencode and pi, the plan-gate,
+  the budget warning and the git guard are absent; the commands and guardrails say the same
+  things, but nothing enforces them.
+
+## Status per target
+
+| Target | Status |
+|---|---|
+| Claude Code | the author's primary harness; compiled and checked by the tests and the zero-drift check |
+| opencode | compiled and checked by the tests and the zero-drift check |
+| pi | compiled and checked by the tests and the zero-drift check; exercised only through a manual test bench; not used day to day as a primary harness |
+
+## pi
+
+Two different questions, kept apart:
+
+- **What this setup emits for pi.** `.pi/agents/`, `.pi/prompts/`, `.pi/APPEND_SYSTEM.md` and
+  one extension, `.pi/extensions/magcc-subagents/`. No hook is emitted for pi, because all five
+  hooks are limited to Claude Code (see the matrix). No `.pi/settings.json` is emitted either: it
+  only exists when an `emit-options.toml` asks for extension packages, and this repository has
+  none.
+- **What the pi target does in general.** The compiler can render hooks for pi when a setup
+  declares them for it; this setup simply does not.
+
+To use the pi output:
+
+- the `pi` binary must be in your `PATH`: the extension starts sub-agents with `pi -p`;
+- the extension has the provider fixed in its source: `PROVIDER = "deepseek"`. You need that
+  provider authenticated in pi, and the model ids come from `[tiers.deepseek]` in
+  `setup/model-policy.toml`;
+- the extension is already in the repository: there is nothing else to install and no companion
+  package. It imports `typebox` and `@earendil-works/pi-coding-agent`, which the pi host
+  provides.
+
+## The plan gate
+
+On Claude Code, the `plan-gate` hook blocks any Write or Edit tool call on `docs/plans/plan-*.md` (a shell redirection is not covered) unless
+`/plan-action` or `/plan-run` was invoked in the last 30 minutes. The invocation is recorded as a
+marker file by `plan-prompt-detect` (when you type the command) or `plan-skill-detect` (when an
+agent calls it). The gate is fail-closed: a missing marker, an expired one or an internal error
+all block, and so does an empty or unreadable hook input.
+
+**Escape hatch**, if you explicitly want to bypass it (a small edit of an existing plan, a plan
+run longer than 30 minutes): create the marker file yourself, then retry the write. Its path is
+
+```text
+<tmpdir>/.plan-ack-<session key>
+```
+
+where `<tmpdir>` is the temporary folder as Node's `os.tmpdir()` reports it (on POSIX the first
+set of `TMPDIR`, `TMP`, `TEMP`, else `/tmp`; on Windows `TEMP` or `TMP`) and `<session key>` is the harness session id, with any
+character outside `A-Za-z0-9_-` replaced by `_` (the parent process id when there is no session
+id). You do not have to compute it: the message printed by the block contains the exact path and
+the command to create it. The file is only checked by its modification time, so `touch` on that
+path (or `Set-Content -Path "<path>" -Value ''` in PowerShell) is enough.
+
+## Contributing
+
+This is a mirror repository: contributions are reviewed and ported by hand. Open an issue to
+discuss a change; do not expect a pull request to be merged as is.
+
+## License
+
+Apache-2.0. See `LICENSE`.

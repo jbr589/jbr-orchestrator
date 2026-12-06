@@ -1,0 +1,7 @@
+jbr-orchestrator — Copyright 2026 Joffray Braga
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository embeds no third-party component. The setup in `setup/` is compiled to the
+`.claude/`, `.opencode/` and `.pi/` trees by `@jbr589/magcc` (Apache-2.0), a development tool
+that is installed from npm as a devDependency and is not redistributed here.

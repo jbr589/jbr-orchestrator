@@ -1,0 +1,18 @@
+{
+  "name": "jbr-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "A multi-agent orchestration setup, defined once and compiled by magcc for several coding CLIs.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "magcc build",
+    "check": "magcc check && node --test"
+  },
+  "devDependencies": {
+    "@jbr589/magcc": "0.1.0"
+  }
+}

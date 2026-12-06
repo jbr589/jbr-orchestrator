@@ -1,0 +1,10 @@
+id          = "plan-skill-detect"
+description = "Detects the plan-action and plan-run commands invoked through the skill tool and drops the time marker that plan-gate reads (complements plan-prompt-detect)."
+event       = "pre-tool"
+# `Skill` is a raw tool name of Claude Code, outside the neutral capability vocabulary: it is
+# passed through as is when the file is emitted. The other targets have no skill-invocation
+# tool, so this hook can never match there, and it drags the whole plan-gate chain with it.
+match       = ["Skill"]
+impl        = "impl/plan-skill-detect.mjs"
+contract    = "block-on-exit-2"
+targets     = ["claude-code"]

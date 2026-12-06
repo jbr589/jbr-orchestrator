@@ -1,0 +1,9 @@
+id          = "plan-prompt-detect"
+description = "Detects /plan-action and /plan-run typed by the user and drops the time marker that plan-gate reads (30-minute window)."
+event       = "prompt-submit"
+match       = []
+impl        = "impl/plan-prompt-detect.mjs"
+contract    = "block-on-exit-2"
+# This hook only makes sense because plan-gate reads its marker; the hard dependency is
+# declared by plan-gate alone (see plan-gate.toml). Claude Code only, like the rest of the chain.
+targets     = ["claude-code"]
