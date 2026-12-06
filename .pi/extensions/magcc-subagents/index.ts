@@ -1,18 +1,23 @@
-// Generated from packages/emitter-pi/src/subagent-runtime.ts — do not edit by hand.
+// Generated from @jbr589/magcc (emitter-pi) — do not edit by hand.
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "typebox";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-// Reference provider — MUST stay in sync with PROVIDER in
-// packages/emitter-pi/src/index.ts (same constant, see the header of
-// packages/emitter-pi/src/subagent-runtime.ts in the source repository).
+// Reference provider, hard-coded here on purpose: it is the same provider that resolves
+// the `model:` values written in the generated agent definitions (.pi/agents/*.md), so
+// that the model an agent declares and the provider this extension launches always agree.
+// It is a literal, not an interpolation, so that this file stays a fixed, reproducible
+// artefact; if the reference provider ever changes, this value changes with the agent
+// definitions, in the same regeneration.
 const PROVIDER = "deepseek";
 
 /** Timeout of the `pi -p` child process. EMITTED constant (deterministic, zero-drift parity);
  * overridable AT RUN TIME by MAGCC_SUBAGENT_TIMEOUT_MS — never a read of a
- * machine-local registry, see the BACKEND-CONTRACT boundary rule. */
+ * machine-local registry: the file stays identical on every machine, and only the
+ * environment of the running process can change the value (same pattern as the
+ * generated hooks, which read their configuration from the environment). */
 const DEFAULT_TIMEOUT_MS = 900000;
 
 /** Resolves the effective timeout. Closed vocabulary: an invalid value (non-finite, <= 0)
@@ -36,7 +41,7 @@ interface AgentDef {
   systemPrompt: string;
 }
 
-/** Strips the "generated file" header (HTML block comment) placed by the emitter. */
+/** Strips the "generated file" header (HTML block comment) placed on the generated agent files. */
 function stripGeneratedHeader(body: string): string {
   return body.replace(/^<!--[^\n]*-->\n\n?/, "").trim();
 }
@@ -70,7 +75,7 @@ function parseAgentMd(content: string): AgentDef | null {
   };
 }
 
-/** Discovers the project agents under .pi/agents (emitted by emitPiAgents — no user/both scope). */
+/** Discovers the project agents under .pi/agents (generated next to this extension — no user/both scope). */
 function discoverAgents(cwd: string): AgentDef[] {
   const dir = path.join(cwd, ".pi", "agents");
   let entries: fs.Dirent[];
@@ -107,8 +112,8 @@ function buildArgs(agent: AgentDef, task: string): string[] {
 
 /** Sends `signal` to the process GROUP of `pid` (negative pid — precondition: spawn with
  * `detached: true`, see runPi): a `pi -p` child can spawn grandchildren (the agent's bash
- * tool) that do NOT receive a signal sent to the child alone, as measured in the hardening
- * spike. `win32` has no POSIX process group:
+ * tool) that do NOT receive a signal sent to the child alone, as measured when hardening
+ * this extension. `win32` has no POSIX process group:
  * declared fallback to killing the child alone, left to the caller (returns `false`). A
  * single point where the exception is absorbed (ESRCH on an already-dead group — `process.kill(-pid, …)`
  * THROWS where a kill on the child alone is a silent no-op): never a `console.log` here,
@@ -191,10 +196,10 @@ function killDescendants(rootPid: number, signal: NodeJS.Signals): number {
 /** Spawn of `pi -p` with an explicit timeout (/proc descent of the descendants THEN kill of the
  * GROUP — `killDescendants` then `killGroup`, MEASURED ORDER: reversing it would lose the
  * grandchildren in a separate session to the kernel reparenting triggered by the group's SIGKILL,
- * see the header of the source repository; rejection quoting the elapsed duration, fallback to
+ * see the ORDER comment in the timeout callback below; rejection quoting the elapsed duration, fallback to
  * the child alone if killGroup fails) and AbortSignal wiring (cancellation triggered by pi, same
- * pair in the same order): the two cover different cases (frozen process vs clean cancellation),
- * see the header of the source repository. `detached: true` (outside win32) is the precondition
+ * pair in the same order): the two cover different cases (frozen process vs clean cancellation:
+ * a frozen process listens to nothing, a clean cancellation is requested by pi itself). `detached: true` (outside win32) is the precondition
  * of the group kill: without it, pgid(child) == pgid(host pi process), and `killGroup` would
  * kill the host. The /proc descent, for its part, does not depend on `detached` — it covers the
  * case where a grandchild is in a DIFFERENT group/session from the child, structurally out of
@@ -229,7 +234,7 @@ function runPi(
       // spawned in a separate session, which then lose their ppid→rootPid link before /proc
       // is even swept: in the reverse order (killGroup THEN killDescendants), the tracer
       // grandchild stayed invisible to the sweep (0 descendants found, survivor
-      // confirmed by the "separate SESSION" test case, section 7). Sweeping /proc FIRST,
+      // confirmed by an end-to-end test with a grandchild in a separate session). Sweeping /proc FIRST,
       // while the parent link is still intact, is therefore required for the
       // "no survivor" guarantee — not a matter of taste.
       killDescendants(proc.pid!, "SIGKILL");

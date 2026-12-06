@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-06
+
+### Added
+
+- A "Development history" section in the README.
+
+### Changed
+
+- The pinned compiler, `@jbr589/magcc`, moves from 0.1.0 to 0.1.1.
+- The generated pi extension (`.pi/extensions/magcc-subagents/index.ts`) is regenerated, with the
+  header `Generated from @jbr589/magcc (emitter-pi)` and comments that no longer refer to the
+  compiler's repository; its behavior is unchanged.
+- The package version moves to 0.1.1.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
