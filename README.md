@@ -149,7 +149,9 @@ To use the pi output:
 On Claude Code, the `plan-gate` hook blocks any Write or Edit tool call on `docs/plans/plan-*.md` (a shell redirection is not covered) unless
 `/plan-action` or `/plan-run` was invoked in the last 30 minutes. The invocation is recorded as a
 marker file by `plan-prompt-detect` (when you type the command) or `plan-skill-detect` (when an
-agent calls it). The gate is fail-closed: a missing marker, an expired one or an internal error
+agent calls it). Both detectors also arm the marker for `/epic-run`, a command this repository
+does not ship: a setup built on this one that adds a command of that name to run an epic gets the
+same marker. The gate is fail-closed: a missing marker, an expired one or an internal error
 all block, and so does an empty or unreadable hook input.
 
 **Escape hatch**, if you explicitly want to bypass it (a small edit of an existing plan, a plan

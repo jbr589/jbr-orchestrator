@@ -1,6 +1,8 @@
 // Shared helper for the plan-gate chain: where the "plan command was invoked" marker lives
 // and how fresh it must be. One marker file per session, so that two parallel sessions on the
-// same machine never unlock each other.
+// same machine never unlock each other. The marker is dropped by a command that drafts or runs
+// a plan; the list of those commands lives in the two detectors (plan-prompt-detect,
+// plan-skill-detect).
 //
 // The marker folder is injectable (`dir`, default: the OS temp folder, hence `TMPDIR`) so
 // that tests never touch the real one.

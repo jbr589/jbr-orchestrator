@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-10
+
+### Changed
+
+- `plan-prompt-detect` and `plan-skill-detect` also arm the plan marker for `/epic-run`, in the
+  plain and the namespaced form. This repository does not ship that command.
+- The `plan-gate` block message also points, generically, to the command a setup uses to run an
+  epic. The marker, its 30-minute window, the Write and Edit coverage and the fail-closed behavior
+  are unchanged.
+- The hooks emitted under `.claude/hooks/` are regenerated.
+- The package version moves to 0.1.3; the pinned compiler, `@jbr589/magcc`, stays at 0.2.0.
+
 ## [0.1.2] - 2026-12-09
 
 ### Changed

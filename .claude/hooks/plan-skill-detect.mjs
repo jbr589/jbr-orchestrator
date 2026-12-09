@@ -1,19 +1,20 @@
 // Generated from setup/hooks/impl/plan-skill-detect.mjs — do not edit by hand.
 // Hook "plan-skill-detect" (event: pre-tool, tool `Skill`).
 //
-// Complements plan-prompt-detect: when an agent invokes the `plan-action` or `plan-run`
-// command through the skill tool (instead of the user typing it), drop the same marker.
-// It never blocks (exit 0).
+// Complements plan-prompt-detect: when an agent invokes the `plan-action`, `plan-run` or
+// `epic-run` command through the skill tool (instead of the user typing it), drop the same
+// marker. It never blocks (exit 0). This repository does not ship `epic-run`: a setup built on
+// it that adds a command of that name gets the same marker.
 //
 // Contract: `evaluate(payload, { dir })` reads `payload.tool_input.skill`; the marker is written
-// when it equals `plan-action` or `plan-run`, or ends with `:plan-action` / `:plan-run`.
-// Always returns `{ block: false }`.
+// when it equals `plan-action`, `plan-run` or `epic-run`, or ends with `:plan-action`,
+// `:plan-run` or `:epic-run`. Always returns `{ block: false }`.
 
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { markerPath } from './lib/plan-marker.mjs';
 
-const ARMING = ['plan-action', 'plan-run'];
+const ARMING = ['plan-action', 'plan-run', 'epic-run'];
 
 const arms = (skill) =>
   typeof skill === 'string' && ARMING.some((s) => skill === s || skill.endsWith(`:${s}`));

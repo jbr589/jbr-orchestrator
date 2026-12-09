@@ -1,5 +1,5 @@
 id          = "plan-gate"
-description = "Blocks writing docs/plans/plan-*.md unless /plan-action or /plan-run was invoked in the last 30 minutes, which forces plan drafting and plan execution through those commands. The block message names the escape hatch."
+description = "Blocks writing docs/plans/plan-*.md unless /plan-action or /plan-run, or a command that runs an epic, was invoked in the last 30 minutes, which forces plan drafting and plan execution through those commands. The block message names the escape hatch."
 event       = "pre-tool"
 # Edit is covered as well as Write: a gate that only watches Write is bypassed by an edit.
 match       = ["write", "edit"]

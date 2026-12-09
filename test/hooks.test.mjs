@@ -130,6 +130,15 @@ describe('plan-gate', () => {
     assert.match(v.message, /\/plan-action/);
   });
 
+  it('names /plan-action, /plan-run and, generically, the command that runs an epic', () => {
+    const v = gate(write(PLAN), { dir, now: MTIME_MS });
+    assert.ok(v.message.includes('/plan-action <description>'));
+    assert.ok(v.message.includes('/plan-run docs/plans/plan-<slug>.agent.md'));
+    assert.ok(v.message.includes('or the command your setup uses to run an epic'));
+    // The public tree does not ship /epic-run: the message never sends anyone looking for it.
+    assert.ok(!v.message.includes('epic-run'), 'no command absent from this repository');
+  });
+
   it('puts the exact marker path in the block message, as the escape hatch', () => {
     const v = gate(write(PLAN), { dir, now: MTIME_MS });
     assert.ok(v.message.includes(markerFile()), `message must contain ${markerFile()}`);
@@ -268,6 +277,26 @@ describe('plan-prompt-detect and plan-skill-detect', () => {
       assert.ok(existsSync(marker()));
     });
 
+    it('drops the marker for /epic-run, with or without arguments', () => {
+      promptDetect(prompt('/epic-run docs/epics/epic-demo.md'), { dir });
+      assert.ok(existsSync(marker()));
+      promptDetect(prompt('/epic-run', 'sess2'), { dir });
+      assert.ok(existsSync(marker('sess2')));
+    });
+
+    it('also arms /epic-run in the namespaced form', () => {
+      promptDetect(prompt('/orchestrator:epic-run docs/epics/epic-demo.md'), { dir });
+      assert.ok(existsSync(marker()));
+    });
+
+    it('does not arm for a longer name or a quoted /epic-run', () => {
+      const prompts = ['/epic-runner', '/epic-run-x', '/epic-runs', '/epic', 'please run /epic-run', ' /epic-run', 'epic-run'];
+      for (const text of prompts) {
+        assert.deepEqual(promptDetect(prompt(text), { dir }), { block: false }, text);
+        assert.equal(existsSync(marker()), false, `must not arm for: ${JSON.stringify(text)}`);
+      }
+    });
+
     it('does not arm for other prompts', () => {
       const prompts = ['hello', '/idea something', '/plan-run-x', '/plan-runner', '/plan-actions', 'please run /plan-run',
         ' /plan-run', 'plan-run', '', '/plan'];
@@ -298,6 +327,20 @@ describe('plan-prompt-detect and plan-skill-detect', () => {
     it('also arms for a namespaced skill name', () => {
       assert.deepEqual(skillDetect(skill('orchestrator:plan-action'), { dir }), { block: false });
       assert.ok(existsSync(marker()));
+    });
+
+    it('drops the marker for the epic-run skill, plain and namespaced', () => {
+      skillDetect(skill('epic-run'), { dir });
+      assert.ok(existsSync(marker()));
+      skillDetect(skill('orchestrator:epic-run', 'sess2'), { dir });
+      assert.ok(existsSync(marker('sess2')));
+    });
+
+    it('does not arm for a skill name that only contains epic-run', () => {
+      for (const name of ['epic-runner', 'xepic-run', 'epic-run-x', 'epic-run:extra', 'ns:epic-run-x', 'epic']) {
+        assert.deepEqual(skillDetect(skill(name), { dir }), { block: false }, name);
+        assert.equal(existsSync(marker()), false, `must not arm for: ${JSON.stringify(name)}`);
+      }
     });
 
     it('does not arm for other skills', () => {
@@ -349,6 +392,32 @@ describe('plan-prompt-detect and plan-skill-detect', () => {
       const r = runHook('plan-prompt-detect', JSON.stringify(prompt('/plan-run x', 'entry2')), { TMPDIR: dir });
       assert.equal(r.code, 0);
       assert.ok(existsSync(marker('entry2')));
+    });
+
+    it('a typed /epic-run unlocks the gate for the same session only', () => {
+      promptDetect(prompt('/epic-run docs/epics/epic-demo.md'), { dir });
+      const mtime = statSync(marker()).mtimeMs;
+      assert.equal(gate(PLAN, { dir, now: mtime + 60_000 }).block, false);
+      assert.equal(gate({ ...PLAN, session_id: 'sess2' }, { dir, now: mtime + 60_000 }).block, true);
+    });
+
+    it('an epic-run skill invocation unlocks the gate, and the marker goes stale after 30 minutes', () => {
+      skillDetect(skill('epic-run'), { dir });
+      const mtime = statSync(marker()).mtimeMs;
+      assert.equal(gate(PLAN, { dir, now: mtime + 60_000 }).block, false);
+      assert.equal(gate(PLAN, { dir, now: mtime + 30 * 60 * 1000 }).block, true);
+    });
+
+    it('the real hooks arm the marker for /epic-run and the epic-run skill, not for /epic-runner', () => {
+      const p = runHook('plan-prompt-detect', JSON.stringify(prompt('/epic-run x', 'entry3')), { TMPDIR: dir });
+      assert.equal(p.code, 0);
+      assert.ok(existsSync(marker('entry3')));
+      const s = runHook('plan-skill-detect', JSON.stringify(skill('epic-run', 'entry4')), { TMPDIR: dir });
+      assert.equal(s.code, 0);
+      assert.ok(existsSync(marker('entry4')));
+      const n = runHook('plan-prompt-detect', JSON.stringify(prompt('/epic-runner x', 'entry5')), { TMPDIR: dir });
+      assert.equal(n.code, 0);
+      assert.equal(existsSync(marker('entry5')), false);
     });
   });
 });

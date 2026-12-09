@@ -1,5 +1,5 @@
 id          = "plan-prompt-detect"
-description = "Detects /plan-action and /plan-run typed by the user and drops the time marker that plan-gate reads (30-minute window)."
+description = "Detects /plan-action, /plan-run and /epic-run typed by the user and drops the time marker that plan-gate reads (30-minute window)."
 event       = "prompt-submit"
 match       = []
 impl        = "impl/plan-prompt-detect.mjs"

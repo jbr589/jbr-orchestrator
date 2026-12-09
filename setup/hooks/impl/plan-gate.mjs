@@ -1,9 +1,11 @@
 // Hook "plan-gate" (event: pre-tool, tools Write and Edit).
 //
-// Blocks writing a plan file (`docs/plans/plan-*.md`) unless /plan-action or /plan-run was
-// invoked in the last 30 minutes: that is what forces plan drafting through /plan-action and
-// plan execution through /plan-run. The invocation is recorded by plan-prompt-detect and
-// plan-skill-detect as a marker file (see lib/plan-marker.mjs).
+// Blocks writing a plan file (`docs/plans/plan-*.md`) unless /plan-action or /plan-run, or a
+// command that runs an epic, was invoked in the last 30 minutes: that is what forces plan
+// drafting through /plan-action and plan execution through /plan-run. The invocation is
+// recorded by plan-prompt-detect and plan-skill-detect as a marker file (see
+// lib/plan-marker.mjs); besides these two commands, the detectors also arm on /epic-run, which
+// this repository does not ship.
 //
 // FAIL-CLOSED, on purpose: a marker that is missing, unreadable or too old blocks, and so does
 // any internal error. The block message names the escape hatch (create the marker file, exact
@@ -43,8 +45,8 @@ No /plan-action or /plan-run invocation was seen in the last 30 minutes.
 
 - Drafting a plan: run /plan-action <description> BEFORE writing any plan file. It produces the
   two files (human view plan-<slug>.md, agent view plan-<slug>.agent.md).
-- Executing a plan (summary table, status field): run /plan-run docs/plans/plan-<slug>.agent.md;
-  it is the only path that writes into a plan.
+- Executing a plan (summary table, status field): run /plan-run docs/plans/plan-<slug>.agent.md,
+  or the command your setup uses to run an epic; it is the only path that writes into a plan.
 
 Do not bypass this gate silently: propose the command to the user now.
 

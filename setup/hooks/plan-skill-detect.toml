@@ -1,5 +1,5 @@
 id          = "plan-skill-detect"
-description = "Detects the plan-action and plan-run commands invoked through the skill tool and drops the time marker that plan-gate reads (complements plan-prompt-detect)."
+description = "Detects the plan-action, plan-run and epic-run commands invoked through the skill tool and drops the time marker that plan-gate reads (complements plan-prompt-detect)."
 event       = "pre-tool"
 # `Skill` is a raw tool name of Claude Code, outside the neutral capability vocabulary: it is
 # passed through as is when the file is emitted. The other targets have no skill-invocation
