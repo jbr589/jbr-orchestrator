@@ -1,7 +1,7 @@
 # jbr-orchestrator
 
 A multi-agent orchestration setup, written once in `setup/` and compiled by
-[`@jbr589/magcc`](https://www.npmjs.com/package/@jbr589/magcc) 0.1.1 for Claude Code, opencode and
+[`@jbr589/magcc`](https://www.npmjs.com/package/@jbr589/magcc) 0.2.0 for Claude Code, opencode and
 pi.
 
 Everything in this repository is in English. This is a mirror repository: contributions are
@@ -38,7 +38,7 @@ harness exposes. The opencode output is compiled on `github-copilot` ids and the
 
 ## Requirements
 
-Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.1.1); nothing else
+Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.2.0); nothing else
 is installed.
 
 To actually use the compiled outputs you also need accounts for the providers they are wired to:

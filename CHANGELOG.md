@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-09
+
+### Changed
+
+- The pinned compiler, `@jbr589/magcc`, moves from 0.1.1 to 0.2.0.
+- The generated files are unchanged.
+- The package version moves to 0.1.2.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added
