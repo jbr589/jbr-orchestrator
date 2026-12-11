@@ -1,0 +1,10 @@
+id          = "session-end"
+description = "Closes the registry entry opened by session-start: sets the end time and status ended (a minimal entry is written when the start was never recorded)."
+event       = "session-end"
+match       = []
+impl        = "impl/session-end.mjs"
+contract    = "block-on-exit-2"
+# Claude Code and pi, for the same reasons as session-start: opencode has no event for the end of
+# a session, pi fires a shutdown event. The body never blocks, so pi's non-blocking events are
+# not a limit here.
+targets     = ["claude-code", "pi"]

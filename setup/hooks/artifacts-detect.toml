@@ -1,0 +1,11 @@
+id          = "artifacts-detect"
+description = "Notes the artifacts the session produced (an idea, a plan, a merge or pull request, a worktree, a branch, seen through Write, Edit and Bash calls) and appends them to the session's registry entry (type, ref, time; one entry per type and ref)."
+event       = "post-tool"
+match       = []
+impl        = "impl/artifacts-detect.mjs"
+contract    = "block-on-exit-2"
+# Claude Code only. On opencode the registry is absent (see session-start), so there would be no
+# entry to append to. On pi the body would never match: it filters on the tool names Write, Edit
+# and Bash, while pi names its tools in lower case (write, edit, bash), so the hook would run for
+# nothing. Consequence: a pi entry never has artifacts.
+targets     = ["claude-code"]

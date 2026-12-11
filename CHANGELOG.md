@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-11
+
+jbr-orchestrator 0.3.0 compiles with `@jbr589/magcc` 0.2.0.
+
+### Added
+
+- A session registry: the `session-start`, `session-end` and `artifacts-detect` hooks keep one
+  JSON file per session (`MAGCC_SESSIONS_DIR`, or `.magcc/sessions` in the home folder) with its
+  start, its end and what it produced (ideas, plans, merge or pull requests, worktrees, branches).
+  Writes are atomic and the hooks never block. `session-start` and `session-end` are emitted for
+  Claude Code and pi, `artifacts-detect` for Claude Code only; opencode gets none.
+- `setup/hooks/impl/lib/sessions-registry.mjs`: the shared library of those hooks.
+- `scripts/sessions.mjs list [--json] [--dir <folder>]`: a read-only reader of the registry, with
+  a derived `ended`, `alive` (best effort) or `unknown` display. No dependency.
+- `docs/session-registry.md`: the format of the registry.
+- `/ask-can-close`: checks what the current session spawned (agents, worktrees, branches, merge
+  or pull requests, plans, notes) and says whether it can be closed. Forge commands always name
+  their repository, with `glab -R` or `gh -R`.
+- `/pipeline-run` and the `plan-pipeline` pipeline (`setup/pipeline/plan-pipeline.toml`, compiled
+  into `pipelines/`): capture an idea, triage it, write a plan if it is ripe, one step at a time,
+  through `npx magcc pipeline-run`.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

@@ -1,0 +1,16 @@
+{
+  "sessionId": "bad-artifacts",
+  "cwd": "/work/art",
+  "startedAt": "2026-03-02T08:00:00.000Z",
+  "status": "ended",
+  "endedAt": "2026-03-02T08:30:00.000Z",
+  "artifacts": [
+    { "type": "idea", "ref": "idea-ok", "at": "2026-03-02T08:01:00.000Z" },
+    { "type": "commit", "ref": "abc123", "at": "2026-03-02T08:02:00.000Z" },
+    "just text",
+    { "type": "mr", "at": "2026-03-02T08:03:00.000Z" },
+    { "type": "plan", "ref": "plan-no-time" },
+    null,
+    { "type": "branch", "ref": "feat/ok", "at": "2026-03-02T08:04:00.000Z" }
+  ]
+}

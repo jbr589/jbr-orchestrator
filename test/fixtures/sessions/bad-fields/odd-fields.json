@@ -1,0 +1,8 @@
+{
+  "sessionId": "odd-fields",
+  "pid": "4242",
+  "cwd": 42,
+  "startedAt": 7,
+  "status": "ended",
+  "endedAt": true
+}

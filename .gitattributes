@@ -12,6 +12,7 @@
 .claude/** -text
 .opencode/** -text
 .pi/** -text
+pipelines/** -text
 .gitattributes -text
 AGENTS.md -text
 CLAUDE.md -text

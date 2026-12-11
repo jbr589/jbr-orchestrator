@@ -1,0 +1,12 @@
+{
+  "sessionId": "cli-ended",
+  "pid": 2147483646,
+  "cwd": "/work/beta",
+  "startedAt": "2026-02-02T09:00:00.000Z",
+  "status": "ended",
+  "endedAt": "2026-02-02T09:30:00.000Z",
+  "artifacts": [
+    { "type": "idea", "ref": "idea-a", "at": "2026-02-02T09:05:00.000Z" },
+    { "type": "branch", "ref": "feat/a", "at": "2026-02-02T09:06:00.000Z" }
+  ]
+}

@@ -1,0 +1,12 @@
+id          = "session-start"
+description = "Records the opening of the session in the session registry (one JSON file per session: session id, parent pid, cwd, start time, status open). A resumed session is reopened and keeps its artifacts."
+event       = "session-start"
+match       = []
+impl        = "impl/session-start.mjs"
+contract    = "block-on-exit-2"
+# Claude Code and pi. Not opencode: it has no event for the end of a session, so an entry opened
+# there would never be closed (an inconsistent registry is worse than none). pi fires a start and
+# a shutdown event of its own, so the pair works there. The body never blocks, which is why pi's
+# lack of a blocking verdict on these events does not matter. The artifacts-detect hook is
+# Claude Code only, so a pi entry has no artifacts (a valid subset, not a broken entry).
+targets     = ["claude-code", "pi"]

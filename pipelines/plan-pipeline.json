@@ -1,0 +1,66 @@
+{
+  "id": "plan-pipeline",
+  "description": "From an idea to a plan: capture (idea box) -> triage -> turn it into an action plan (two files) through the planner agent.",
+  "state": {
+    "promote": {
+      "type": "enum",
+      "default": "no",
+      "values": [
+        "yes",
+        "no"
+      ]
+    }
+  },
+  "nodes": [
+    {
+      "id": "start",
+      "type": "start"
+    },
+    {
+      "id": "capture",
+      "type": "command",
+      "ref": "idea",
+      "label": "Capture the idea in the box (docs/ideas/)"
+    },
+    {
+      "id": "triage",
+      "type": "branch",
+      "label": "Is the idea mature enough to become a plan?"
+    },
+    {
+      "id": "plan",
+      "type": "command",
+      "ref": "plan-action",
+      "agent": "planner",
+      "label": "Write the plan (docs/plans/)"
+    },
+    {
+      "id": "end",
+      "type": "end"
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "capture"
+    },
+    {
+      "from": "capture",
+      "to": "triage"
+    },
+    {
+      "from": "triage",
+      "to": "plan",
+      "condition": "promote == 'yes'"
+    },
+    {
+      "from": "triage",
+      "to": "end",
+      "condition": "promote == 'no'"
+    },
+    {
+      "from": "plan",
+      "to": "end"
+    }
+  ]
+}

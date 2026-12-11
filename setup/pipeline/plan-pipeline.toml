@@ -1,0 +1,62 @@
+# Pipeline plan-pipeline: FROM AN IDEA TO A PLAN.
+# capture (idea box) -> triage -> turn the idea into an action plan.
+# The pipeline models the decision only: the `promote` state says whether the captured idea is
+# mature enough to become a plan. Writing the plan files is the job of the plan-action command,
+# not of a dedicated node.
+[pipeline]
+id          = "plan-pipeline"
+description = "From an idea to a plan: capture (idea box) -> triage -> turn it into an action plan (two files) through the planner agent."
+
+# Triage decision: turn the captured idea into a plan, or leave it as a draft.
+[state.promote]
+type    = "enum"
+values  = ["yes", "no"]
+default = "no"
+
+[[node]]
+id   = "start"
+type = "start"
+
+[[node]]
+id    = "capture"
+type  = "command"
+ref   = "idea"
+label = "Capture the idea in the box (docs/ideas/)"
+
+[[node]]
+id    = "triage"
+type  = "branch"
+label = "Is the idea mature enough to become a plan?"
+
+[[node]]
+id    = "plan"
+type  = "command"
+ref   = "plan-action"
+agent = "planner"
+label = "Write the plan (docs/plans/)"
+
+[[node]]
+id   = "end"
+type = "end"
+
+[[edge]]
+from = "start"
+to   = "capture"
+
+[[edge]]
+from = "capture"
+to   = "triage"
+
+[[edge]]
+from      = "triage"
+to        = "plan"
+condition = "promote == 'yes'"
+
+[[edge]]
+from      = "triage"
+to        = "end"
+condition = "promote == 'no'"
+
+[[edge]]
+from = "plan"
+to   = "end"

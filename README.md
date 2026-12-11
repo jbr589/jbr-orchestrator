@@ -10,10 +10,10 @@ reviewed and ported by hand.
 ## Why
 
 Most "agent setups" are a folder of prompts tied to one tool. This one is a worked example of the
-opposite: seven role-typed agents, four commands, five always-loaded guardrails and a handful of
-guard hooks, defined in one neutral source and compiled to each target, with the losses of each
-target stated instead of hidden. It shows that `magcc` can produce a real orchestrator, not only a
-toy.
+opposite: seven role-typed agents, six commands, five always-loaded guardrails, a handful of
+guard hooks and a session registry, defined in one neutral source and compiled to each target,
+with the losses of each target stated instead of hidden. It shows that `magcc` can produce a real
+orchestrator, not only a toy.
 
 ## Fork it
 
@@ -29,17 +29,18 @@ harness exposes. The opencode output is compiled on `github-copilot` ids and the
 | Part | Content |
 |---|---|
 | Agents (7) | `architect`, `planner` (tier deep); `engineer`, `reviewer`, `test` (tier standard); `scout`, `editor` (tier fast) |
-| Commands (4) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea) |
+| Commands (6) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea), `/ask-can-close` (can this session be closed without losing anything?), `/pipeline-run` (run a compiled pipeline step by step) |
 | Guardrails (5) | explicit delegation cap, explicit git target, Node hook bodies, zero drift, sub-agent budget |
-| Hooks (5) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard` |
-| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget). No dependency. |
-| Docs | `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic |
+| Hooks (8) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard`; the session registry hooks `session-start`, `session-end`, `artifacts-detect` (see Session registry) |
+| Pipeline (1) | `plan-pipeline` (`setup/pipeline/plan-pipeline.toml`): capture an idea, triage it, write a plan if it is ripe (see Pipelines) |
+| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry (see Session registry). No dependency. |
+| Docs | `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic; `docs/session-registry.md`: the format of the session registry |
 | Model policy | `setup/model-policy.toml`: the only file that names real models |
 
 ## Requirements
 
 Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.2.0); nothing else
-is installed.
+is installed. jbr-orchestrator 0.3.0 compiles with `@jbr589/magcc` 0.2.0.
 
 To actually use the compiled outputs you also need accounts for the providers they are wired to:
 opencode is compiled against the `github-copilot` provider (the ids of `[tiers.github-copilot]`
@@ -73,14 +74,18 @@ setup/                 the source: edit this
   agents/              one file per agent (tier, capabilities, access, instructions)
   commands/            one file per command
   hooks/               hook descriptors (*.toml) and their Node bodies (impl/)
+  pipeline/            one file per pipeline (graph, state, conditions)
   memory/guardrails/   the always-loaded rules
   model-policy.toml    tier -> model per provider
 scripts/plan-graph.mjs plan graph validator
 scripts/epic-graph.mjs epic graph and summary table validator
 scripts/token-usage.mjs sub-agent context measure
+scripts/sessions.mjs   session registry reader
 docs/plan-format.md    plan format
 docs/epic-format.md    epic format
-.claude/  .opencode/  .pi/  AGENTS.md  CLAUDE.md  .gitattributes
+docs/session-registry.md
+                       session registry format
+.claude/  .opencode/  .pi/  pipelines/  AGENTS.md  CLAUDE.md  .gitattributes
                        generated outputs: never edit by hand, regenerate with `npx magcc build`
 ```
 
@@ -95,16 +100,17 @@ Taken from the `WARN` lines printed by `npx magcc build` on this setup, and from
 | Feature | Claude Code | opencode | pi | Evidence |
 |---|---|---|---|---|
 | The five guard hooks | yes | no | no | `targets = ["claude-code"]` in each of the five descriptors. The build prints no WARN for this loss: it comes from the descriptors, not from a compiler limit. |
+| Session registry hooks | yes | no | start and end only | `targets = ["claude-code", "pi"]` for `session-start` and `session-end`, `["claude-code"]` for `artifacts-detect`: pi entries have no artifacts, opencode writes no entry (it has no end-of-session event). No WARN: the losses come from the descriptors. On pi the hook bodies are proved by the tests only; the emitted pi extensions are not exercised. |
 | Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
 | Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
-| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run` and `epic-run`; pi "carries tier/effort with no equivalent in a prompt template". |
-| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `plan-action`, `plan-run`, `epic-run` (a pi command is a plain prompt template). |
-| Tool allowlist on `/idea` (read and write only) | yes | no | no | WARN: opencode "cannot express capabilities" for `idea`; pi WARN for `idea`. |
+| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run`, `epic-run`, `ask-can-close` and `pipeline-run`; pi "carries tier/effort with no equivalent in a prompt template". |
+| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run` (a pi command is a plain prompt template). |
+| Tool allowlist on `/idea` (read and write only) and `/ask-can-close` (read and shell only) | yes | no | no | WARN: opencode "cannot express capabilities" for `idea` and `ask-can-close`; pi WARN for both. |
 | Tier `deep` as a distinct model | yes | no | no | WARN: `deep` unavailable for `github-copilot` (opencode, three entities) and for `deepseek` (pi, `architect` and `planner`): both fall back to `standard`. |
-| Default value of the `mode` argument of `/plan-run` and `/epic-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice for each of the two commands. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
+| Default value of the `mode` argument of `/plan-run`, `/epic-run` and `/pipeline-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice for each of the three commands. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
 | Read-only tool allowlist on `reviewer` and `scout` (read, search, shell) | yes | partial | yes | No write or edit tools; the shell is kept for observation, so read-only is not absolute. Claude Code emits `tools: Read, Grep, Glob, Bash` and pi `tools: read, grep, find, bash`. opencode emits `permission: write: deny, edit: deny` but WARN: opencode "cannot express capabilities" for `reviewer` and `scout`, so the rest of the allowlist is not enforced there. |
 
-What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the four commands,
+What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the six commands,
 and the five guardrails (loaded through `CLAUDE.md`, `AGENTS.md` and `.pi/APPEND_SYSTEM.md`).
 
 What the table means in practice:
@@ -130,12 +136,14 @@ What the table means in practice:
 Two different questions, kept apart:
 
 - **What this setup emits for pi.** `.pi/agents/`, `.pi/prompts/`, `.pi/APPEND_SYSTEM.md` and
-  one extension, `.pi/extensions/magcc-subagents/`. No hook is emitted for pi, because all five
-  hooks are limited to Claude Code (see the matrix). No `.pi/settings.json` is emitted either: it
+  extensions: `.pi/extensions/magcc-subagents/`, and `.pi/extensions/session-start/` and
+  `.pi/extensions/session-end/`, which run the two session registry hooks (their bodies are in
+  `.pi/magcc-hooks/`). The five guard hooks and `artifacts-detect` are limited to Claude Code
+  (see the matrix), so they are not emitted for pi. No `.pi/settings.json` is emitted either: it
   only exists when an `emit-options.toml` asks for extension packages, and this repository has
   none.
-- **What the pi target does in general.** The compiler can render hooks for pi when a setup
-  declares them for it; this setup simply does not.
+- **What the pi target does in general.** The compiler renders a hook for pi when a setup
+  declares it for that target; this setup does so for the two session registry hooks only.
 
 To use the pi output:
 
@@ -192,6 +200,46 @@ never to the current directory. Exit codes: 0 valid, 1 invalid, 2 usage error or
 and level by level, asking for confirmation before each level. After each plan it edits the
 `Status` and `Date` cells of the summary table with a plain edit and requires `--check` to pass.
 There is no writer for the table in this version.
+
+## Session registry
+
+On Claude Code (and partly on pi), three hooks keep a registry of sessions: one JSON file per
+session in `MAGCC_SESSIONS_DIR`, or `.magcc/sessions` in your home folder. `session-start` opens
+the entry, `session-end` closes it, and `artifacts-detect` records what the session produced:
+ideas, plans, merge or pull requests (only when the command's output shows their URL),
+worktrees and branches. The hooks never block a session. The format is in
+`docs/session-registry.md`.
+
+```sh
+node scripts/sessions.mjs list           # one line per session
+node scripts/sessions.mjs list --json    # the same, as JSON
+node scripts/sessions.mjs list --dir <folder>
+```
+
+`list` only reads. Its `alive` value is a best effort: it probes the recorded process id, which
+is the parent of the hook process, not necessarily the harness itself. On Claude Code that parent
+is a short-lived shell, so an open session shows as `unknown` (with `status: open` in `--json`)
+rather than `alive`.
+
+`/ask-can-close` answers the question "can I close this session?" from git, the forge and the
+harness's own list of running sub-agents; it does not read the registry.
+
+## Pipelines
+
+A pipeline is a graph of steps (commands or agents, branches on a small persisted state, bounded
+loops) written in `setup/pipeline/<id>.toml` and compiled by `npx magcc build` into
+`pipelines/<id>.json` and `pipelines/<id>.sh`. This setup ships one, `plan-pipeline`: capture an
+idea with `/idea`, triage it, and if it is ripe write a plan with `/plan-action` through the
+`planner` agent.
+
+```sh
+npx magcc pipeline-run --json plan-pipeline    # validate the graph and print it
+```
+
+`/pipeline-run plan-pipeline` runs it inside the harness, one step at a time; the run state is
+kept in `.magcc/pipeline-<id>.state`, which is not committed. The generated `pipelines/<id>.sh`
+only documents and sequences the steps (its dispatch is a placeholder): `/pipeline-run` is the
+runtime.
 
 ## Measuring the sub-agent budget
 

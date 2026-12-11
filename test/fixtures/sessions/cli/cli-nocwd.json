@@ -1,0 +1,7 @@
+{
+  "sessionId": "cli-nocwd",
+  "startedAt": "2026-01-05T09:00:00.000Z",
+  "status": "ended",
+  "endedAt": "2026-01-05T09:10:00.000Z",
+  "artifacts": [{ "type": "plan", "ref": "plan-b", "at": "2026-01-05T09:05:00.000Z" }]
+}
