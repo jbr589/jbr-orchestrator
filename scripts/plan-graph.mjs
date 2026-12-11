@@ -80,17 +80,27 @@ export function parsePlan(text) {
   return phases;
 }
 
-export function analyze(phases) {
+// Options (all optional, the defaults give the plan behavior): `requireAgent` false skips the
+// Agent line and tier checks, `unit` names the entity in the cycle message, `empty` is the
+// message for an input without any node. epic-graph.mjs reuses this function with them. `unit` is
+// a singular noun: the cycle message appends an "s" to it.
+export function analyze(phases, {
+  requireAgent = true,
+  unit = 'phase',
+  empty = 'no phase found (expected "## Phase <N> - <title>" headings)',
+} = {}) {
   const problems = [];
-  if (phases.length === 0) problems.push('no phase found (expected "## Phase <N> - <title>" headings)');
+  if (phases.length === 0) problems.push(empty);
   const ids = new Set();
   for (const p of phases) {
     if (ids.has(p.id)) problems.push(`${p.id}: duplicate id`);
     ids.add(p.id);
     if (!p.hasMeta) problems.push(`${p.id}: missing meta comment`);
     else if (!p.hasDeps) problems.push(`${p.id}: missing depends-on in the meta comment`);
-    if (p.agent === null) problems.push(`${p.id}: missing or malformed "**Agent** : <role> (tier <t>)" line`);
-    else if (!TIERS.includes(p.tier)) problems.push(`${p.id}: tier "${p.tier}" is not one of ${TIERS.join('|')}`);
+    if (requireAgent) {
+      if (p.agent === null) problems.push(`${p.id}: missing or malformed "**Agent** : <role> (tier <t>)" line`);
+      else if (!TIERS.includes(p.tier)) problems.push(`${p.id}: tier "${p.tier}" is not one of ${TIERS.join('|')}`);
+    }
     for (const d of p.dependsOn) {
       if (d === p.id) problems.push(`${p.id}: self-dependency`);
       else if (!phases.some((q) => q.id === d)) problems.push(`${p.id}: unknown dependency ${d}`);
@@ -108,7 +118,7 @@ export function analyze(phases) {
     next.forEach((p) => placed.add(p.id));
   }
   const stuck = unique.filter((p) => !placed.has(p.id)).map((p) => p.id);
-  if (stuck.length) problems.push(`cycle (phases on or behind it): ${stuck.join(', ')}`);
+  if (stuck.length) problems.push(`cycle (${unit}s on or behind it): ${stuck.join(', ')}`);
   const groups = new Map();
   for (const p of unique) if (p.group) groups.set(p.group, [...(groups.get(p.group) || []), p]);
   for (const [g, members] of groups) {

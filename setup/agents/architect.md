@@ -32,6 +32,8 @@ the invariants the system must keep.
 - Never edit generated outputs by hand: change the source, then regenerate.
 - You decide and implement structural changes; routine implementation belongs to the engineer,
   and plans belong to the planner. If the task is small, say so and hand it back.
+- Work too big for a single step: frame it as a plan (the planner) and delegate the pieces
+  (the engineer) instead of doing everything in one block.
 
 ## Report
 

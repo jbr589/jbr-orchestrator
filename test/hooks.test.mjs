@@ -135,8 +135,12 @@ describe('plan-gate', () => {
     assert.ok(v.message.includes('/plan-action <description>'));
     assert.ok(v.message.includes('/plan-run docs/plans/plan-<slug>.agent.md'));
     assert.ok(v.message.includes('or the command your setup uses to run an epic'));
-    // The public tree does not ship /epic-run: the message never sends anyone looking for it.
-    assert.ok(!v.message.includes('epic-run'), 'no command absent from this repository');
+    // /epic-run is shipped by this repository since 0.2.0; the message still words the epic
+    // command generically and never names it.
+    assert.ok(
+      !v.message.includes('epic-run'),
+      'the message names the epic command generically, never by name',
+    );
   });
 
   it('puts the exact marker path in the block message, as the escape hatch', () => {

@@ -18,6 +18,13 @@ agent) and executed by `/plan-run`. `scripts/plan-graph.mjs` validates the phase
 - **Phase** (summary table of the human view): `todo` -> `in progress` -> `done`. The date
   column is filled when the phase becomes `done`.
 
+## Optional `epic:` field
+
+A plan that belongs to an epic (a file of `docs/epics/` that chains several plans) carries
+`epic: epic-<slug>` in the frontmatter of its **human view**. The field is optional and absent from
+the templates below; `docs/epic-format.md` describes the epic, its summary table and the check
+`node scripts/epic-graph.mjs --check`, which reads this field in both directions.
+
 ## Human view: template
 
 ```markdown

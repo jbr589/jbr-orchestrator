@@ -1,0 +1,7 @@
+{"type":"assistant","timestamp":"2026-11-10T10:00:00Z","requestId":"req_m1","uuid":"uuid-m1-2026-11-10T10:00:00Z","message":{"id":"m1","model":"model-a","content":[],"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":899999,"output_tokens":5}}}
+{"type":"assistant","timestamp":"2026-11-10T10:00:01Z","requestId":"req_m1","uuid":"uuid-m1-2026-11-10T10:00:01Z","message":{"id":"m1","model":"model-a","content":[],"usage":{"input_tokens":7,"cache_creation_input_tokens":7,"cache_read_input_tokens":7,"output_tokens":5}}}
+{"type":"assistant","timestamp":"2026-11-10T10:00:02Z","requestId":"req_syn","uuid":"uuid-syn","message":{"id":"syn","model":"<synthetic>","content":[],"usage":{"input_tokens":9,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}
+{"type":"user","isCompactSummary":true,"timestamp":"2026-11-10T10:00:03Z","message":{"content":"summary of an earlier part of the session"}}
+{"type":"assistant","requestId":"req_nots","uuid":"uuid-nots","message":{"id":"nots","model":"model-a","content":[],"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":500000,"output_tokens":0}}}
+{"type":"user","timestamp":"2026-11-10T10:00:04Z","uuid":"uuid-tr","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"ok"}]}}
+{"type":"assistant","timestamp":"2026-11-10T10:00:05Z","message":{"id":"cut","usage":{"input_tokens":1

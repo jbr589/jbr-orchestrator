@@ -10,7 +10,7 @@ reviewed and ported by hand.
 ## Why
 
 Most "agent setups" are a folder of prompts tied to one tool. This one is a worked example of the
-opposite: seven role-typed agents, three commands, five always-loaded guardrails and a handful of
+opposite: seven role-typed agents, four commands, five always-loaded guardrails and a handful of
 guard hooks, defined in one neutral source and compiled to each target, with the losses of each
 target stated instead of hidden. It shows that `magcc` can produce a real orchestrator, not only a
 toy.
@@ -29,11 +29,11 @@ harness exposes. The opencode output is compiled on `github-copilot` ids and the
 | Part | Content |
 |---|---|
 | Agents (7) | `architect`, `planner` (tier deep); `engineer`, `reviewer`, `test` (tier standard); `scout`, `editor` (tier fast) |
-| Commands (3) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/idea` (capture a raw idea) |
+| Commands (4) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea) |
 | Guardrails (5) | explicit delegation cap, explicit git target, Node hook bodies, zero drift, sub-agent budget |
 | Hooks (5) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard` |
-| Script | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level (no dependency) |
-| Doc | `docs/plan-format.md`: the format of a plan |
+| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget). No dependency. |
+| Docs | `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic |
 | Model policy | `setup/model-policy.toml`: the only file that names real models |
 
 ## Requirements
@@ -76,7 +76,10 @@ setup/                 the source: edit this
   memory/guardrails/   the always-loaded rules
   model-policy.toml    tier -> model per provider
 scripts/plan-graph.mjs plan graph validator
+scripts/epic-graph.mjs epic graph and summary table validator
+scripts/token-usage.mjs sub-agent context measure
 docs/plan-format.md    plan format
+docs/epic-format.md    epic format
 .claude/  .opencode/  .pi/  AGENTS.md  CLAUDE.md  .gitattributes
                        generated outputs: never edit by hand, regenerate with `npx magcc build`
 ```
@@ -94,14 +97,14 @@ Taken from the `WARN` lines printed by `npx magcc build` on this setup, and from
 | The five guard hooks | yes | no | no | `targets = ["claude-code"]` in each of the five descriptors. The build prints no WARN for this loss: it comes from the descriptors, not from a compiler limit. |
 | Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
 | Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
-| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action` and `plan-run`; pi "carries tier/effort with no equivalent in a prompt template". |
-| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `plan-action`, `plan-run` (a pi command is a plain prompt template). |
+| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run` and `epic-run`; pi "carries tier/effort with no equivalent in a prompt template". |
+| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `plan-action`, `plan-run`, `epic-run` (a pi command is a plain prompt template). |
 | Tool allowlist on `/idea` (read and write only) | yes | no | no | WARN: opencode "cannot express capabilities" for `idea`; pi WARN for `idea`. |
 | Tier `deep` as a distinct model | yes | no | no | WARN: `deep` unavailable for `github-copilot` (opencode, three entities) and for `deepseek` (pi, `architect` and `planner`): both fall back to `standard`. |
-| Default value of the `mode` argument of `/plan-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
+| Default value of the `mode` argument of `/plan-run` and `/epic-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice for each of the two commands. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
 | Read-only tool allowlist on `reviewer` and `scout` (read, search, shell) | yes | partial | yes | No write or edit tools; the shell is kept for observation, so read-only is not absolute. Claude Code emits `tools: Read, Grep, Glob, Bash` and pi `tools: read, grep, find, bash`. opencode emits `permission: write: deny, edit: deny` but WARN: opencode "cannot express capabilities" for `reviewer` and `scout`, so the rest of the allowlist is not enforced there. |
 
-What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the three commands,
+What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the four commands,
 and the five guardrails (loaded through `CLAUDE.md`, `AGENTS.md` and `.pi/APPEND_SYSTEM.md`).
 
 What the table means in practice:
@@ -146,13 +149,13 @@ To use the pi output:
 
 ## The plan gate
 
-On Claude Code, the `plan-gate` hook blocks any Write or Edit tool call on `docs/plans/plan-*.md` (a shell redirection is not covered) unless
-`/plan-action` or `/plan-run` was invoked in the last 30 minutes. The invocation is recorded as a
-marker file by `plan-prompt-detect` (when you type the command) or `plan-skill-detect` (when an
-agent calls it). Both detectors also arm the marker for `/epic-run`, a command this repository
-does not ship: a setup built on this one that adds a command of that name to run an epic gets the
-same marker. The gate is fail-closed: a missing marker, an expired one or an internal error
-all block, and so does an empty or unreadable hook input.
+On Claude Code, the `plan-gate` hook blocks any Write or Edit tool call on `docs/plans/plan-*.md` (a
+shell redirection is not covered) unless `/plan-action` or `/plan-run` was invoked in the last 30
+minutes. The invocation is recorded as a marker file by `plan-prompt-detect` (when you type the
+command) or `plan-skill-detect` (when an agent calls it). Both detectors also arm the marker for
+`/epic-run` (see Epics), so the plans written while an epic runs go through. The gate is
+fail-closed: a missing marker, an expired one or an internal error all block, and so does an empty
+or unreadable hook input.
 
 **Escape hatch**, if you explicitly want to bypass it (a small edit of an existing plan, a plan
 run longer than 30 minutes): create the marker file yourself, then retry the write. Its path is
@@ -167,6 +170,51 @@ character outside `A-Za-z0-9_-` replaced by `_` (the parent process id when ther
 id). You do not have to compute it: the message printed by the block contains the exact path and
 the command to create it. The file is only checked by its modification time, so `touch` on that
 path (or `Set-Content -Path "<path>" -Value ''` in PowerShell) is enough.
+
+## Epics
+
+An epic chains existing plans: one file, `docs/epics/epic-<slug>.md`, lists the plans as nodes
+with their dependencies, plus a summary table that mirrors the status of each plan. Each plan
+names its epic in an `epic:` field of its frontmatter. The format is in `docs/epic-format.md`.
+
+```sh
+node scripts/epic-graph.mjs docs/epics/epic-<slug>.md   # graph by level, or the problems found
+node scripts/epic-graph.mjs --json docs/epics/epic-<slug>.md
+node scripts/epic-graph.mjs --check                     # every epic, and the plans that name one
+```
+
+The checker reports unknown dependencies, cycles, a graph that does not converge to a single plan,
+missing plans, a plan that does not name its epic back, and summary table rows that are missing,
+duplicated, orphaned or out of step with their plan. Plans are resolved relative to the epic file,
+never to the current directory. Exit codes: 0 valid, 1 invalid, 2 usage error or unreadable file.
+
+`/epic-run` validates the epic, then runs one `/plan-run` per remaining plan, one after the other
+and level by level, asking for confirmation before each level. After each plan it edits the
+`Status` and `Date` cells of the summary table with a plain edit and requires `--check` to pass.
+There is no writer for the table in this version.
+
+## Measuring the sub-agent budget
+
+The `subagent-budget` guardrail is about context size: a sub-agent call that drags a large context
+costs more and caches worse. `scripts/token-usage.mjs` measures it from the harness's session
+transcripts and keeps nothing but counts and shares. The metric is the share of sub-agent
+calls whose context (input, cache-written and cache-read tokens) reaches 400k tokens; the
+orchestrator's own calls are not counted. Windows are UTC days and half-open: `--since` is
+counted, `--until` is not.
+
+```sh
+node scripts/token-usage.mjs --project <project folder> --since <YYYY-MM-DD> --until <YYYY-MM-DD> --json
+```
+
+`--project` is the folder of one project under the transcripts root (`--root`, default
+`~/.claude/projects`); it has no default. Those folders are named after the project path and usually
+start with a dash: both `--project -<folder>` and `--project=-<folder>` work. The JSON output holds
+`params`, `coverage` (what was read and dropped) and `t1` (the number of sub-agent calls, the calls
+at 400k or more, their share, and four context bands). No price and no cost are computed.
+
+On the author's own setup, 13.83% of sub-agent calls (2,948 of 21,322) reached 400k tokens of
+context over a 14-day window; over a 7-day window after the `subagent-budget` rules were adopted,
+the share was 0.32% (27 of 8,439). Both figures are reproduced by `scripts/token-usage.mjs`.
 
 ## Development history
 

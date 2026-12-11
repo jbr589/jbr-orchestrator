@@ -1,0 +1,1 @@
+{"type":"assistant","timestamp":"2026-11-10T11:30:00Z","requestId":"req_x1","uuid":"uuid-x1-2026-11-10T11:30:00Z","message":{"id":"x1","model":"model-a","content":[],"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":900000,"output_tokens":5}}}
