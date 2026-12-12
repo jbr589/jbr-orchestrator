@@ -1,0 +1,42 @@
+[
+  {
+    "pid": 41001,
+    "id": "a1b2c3d4",
+    "cwd": "/work/alpha",
+    "kind": "background",
+    "startedAt": 1796930250829,
+    "sessionId": "a1b2c3d4-0000-4000-8000-0000000000a1",
+    "name": "PLAN-ALPHA",
+    "status": "waiting",
+    "waitingFor": "input needed",
+    "state": "blocked"
+  },
+  {
+    "id": "feedf00d",
+    "cwd": "/work/main",
+    "kind": "background",
+    "startedAt": 1796925264000,
+    "sessionId": "feedf00d-0000-4000-8000-0000000000d4",
+    "name": "PLAN-GAMMA",
+    "status": "idle",
+    "state": "blocked"
+  },
+  {
+    "pid": 41003,
+    "cwd": "/work/main",
+    "kind": "interactive",
+    "startedAt": 1796925264950,
+    "sessionId": "abcdef12-0000-4000-8000-0000000000e5",
+    "name": "NOTES",
+    "status": "idle"
+  },
+  {
+    "pid": 41004,
+    "cwd": "/work/main",
+    "kind": "interactive",
+    "startedAt": 1796925264951,
+    "sessionId": "12345678-0000-4000-8000-0000000000f6",
+    "name": "WAITER",
+    "status": "waiting"
+  }
+]

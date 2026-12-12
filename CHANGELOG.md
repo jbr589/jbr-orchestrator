@@ -5,6 +5,37 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-12
+
+jbr-orchestrator 0.4.0 compiles with `@jbr589/magcc` 0.2.0.
+
+### Added
+
+- Orchestrated sessions in `scripts/sessions.mjs`: `launch` (checks everything, prints the command,
+  and starts the session in the background with `--confirm`), `orchestrator [--set]` (the address
+  the launched sessions report to), `verdict` (records the end-of-plan verdict), `status` (the
+  snapshot, with state changes recorded), and `close [--check]`, behind a fail-closed guard: the
+  session must be stopped, done or failed (not working, blocked or idle), its plan `done`, its
+  worktrees clean, its branches pushed, no merge or pull request open, and its verdict recent and
+  `closable`. Forges `gh`, `glab`, or
+  `none` for a local remote.
+- An append-only orchestration journal, `journal.jsonl`, next to the registry entries, with closed
+  vocabularies for events, states, reasons and verdicts (see `docs/session-registry.md`).
+- `scripts/lib/sessions-core.mjs` (the pure core) and `scripts/lib/harness/` (the `claude-code`
+  adapter; opencode and pi are not supported yet: `launch` and `close` refuse them).
+- The `report-detect` hook (Claude Code): appends a `report` event, with a scrubbed one-line
+  summary, when a launched session sends a message to another session.
+- `/sessions`: drives the tool from an orchestrator session. `/handover`: writes a verified
+  handover file under `.magcc/` and prints the sentence that starts the next orchestrator session.
+- README: "Running an orchestrator session".
+
+### Fixed
+
+- `sessions list`: `alive` now comes from the harness session list, joined by session id; the
+  pid recorded by `session-start` belongs to a throwaway shell on Claude Code, so it alone never
+  showed a live session. Without an adapter, `list` falls back to the pid of the entry, as before.
+- `sessions list | head -1` no longer fails with `EPIPE`: the command ends quietly with exit 0.
+
 ## [0.3.0] - 2026-12-11
 
 jbr-orchestrator 0.3.0 compiles with `@jbr589/magcc` 0.2.0.

@@ -66,6 +66,14 @@
             "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/artifacts-detect.mjs\""
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/report-detect.mjs\""
+          }
+        ]
       }
     ],
     "SessionEnd": [

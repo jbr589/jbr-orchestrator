@@ -8,13 +8,17 @@
 // exit codes. Nothing here reads the registry of the machine: every test sets MAGCC_SESSIONS_DIR to
 // a throw-away folder, and the spawned command gets one too.
 //
+// Nothing here runs a real harness either: `cli()` points MAGCC_SESSIONS_HARNESS_BIN at a fake
+// binary that records each call in a file and fails, so that `list` never reaches the `claude` of
+// the PATH. A test that wants the harness to answer swaps the binary (see `fakeHarness`).
+//
 // The wall clock only matters where a test builds a session that "just started"; everything else
 // uses sessions that started weeks before any date this suite can run on.
 
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,12 +36,33 @@ const ALIVE_4242 = (pid) => pid === 4242;
 
 let scratch;
 let savedDir;
+let failingHarness;
+let harnessCalls;
+
+/**
+ * A fake harness binary: it appends the argv of each call, as one JSON line, to `callsFile`, prints
+ * `stdout` and exits with `code`. Nothing else, so a test knows exactly what the command asked for.
+ */
+function fakeHarness(file, callsFile, { stdout = '', code = 1 } = {}) {
+  writeFileSync(file, [
+    `#!${process.execPath}`,
+    `require('node:fs').appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(process.argv.slice(2)) + '\\n');`,
+    `process.stdout.write(${JSON.stringify(stdout)});`,
+    `process.exit(${code});`,
+    '',
+  ].join('\n'));
+  chmodSync(file, 0o755);
+}
 
 beforeEach(() => {
   savedDir = process.env.MAGCC_SESSIONS_DIR;
   scratch = mkdtempSync(join(tmpdir(), 'magcc-list-'));
   mkdirSync(join(scratch, 'registry'));
   process.env.MAGCC_SESSIONS_DIR = join(scratch, 'registry');
+  mkdirSync(join(scratch, 'fake-harness'));
+  failingHarness = join(scratch, 'fake-harness', 'claude');
+  harnessCalls = join(scratch, 'fake-harness', 'calls.log');
+  fakeHarness(failingHarness, harnessCalls);
 });
 
 afterEach(() => {
@@ -64,9 +89,17 @@ function captureStderr(fn) {
 
 const linesOf = (text) => text.split('\n').filter((line) => line.trim() !== '');
 
-/** Spawn the command. `env` entries set to undefined are removed from the environment. */
+/** The calls the fake harness received, as argv lists; an empty list when it was never run. */
+const harnessCallsMade = () => (existsSync(harnessCalls)
+  ? readFileSync(harnessCalls, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  : []);
+
+/**
+ * Spawn the command. `env` entries set to undefined are removed from the environment. The harness
+ * is, by default, a fake that records its calls and fails: the real one is never run.
+ */
 function cli(args, { env = {}, cwd } = {}) {
-  const full = { ...process.env, ...env };
+  const full = { ...process.env, MAGCC_SESSIONS_HARNESS_BIN: failingHarness, ...env };
   for (const [name, value] of Object.entries(full)) if (value === undefined) delete full[name];
   const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: full, cwd });
   return { code: r.status, out: r.stdout, err: r.stderr };
@@ -583,5 +616,168 @@ describe('listSessions: values that look present but are not usable', () => {
     assert.equal(r.sessions.length, 1);
     assert.equal(r.sessions[0]['pid'], null);
     assert.equal(r.sessions[0]['display'], 'unknown');
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// `list` asks the harness which sessions are really running. The answer is joined to the registry
+// entries by SESSION ID: the pid written by the session-start hook is the one of a short-lived
+// parent and cannot be trusted, the pid the harness gives for the very same session can.
+describe('list (command line): alive, as told by the harness', () => {
+  const SID = '5e55f00d-0000-4000-8000-0000000000aa';
+  const SID_OTHER = '5e55f00d-0000-4000-8000-0000000000bb';
+  const GONE_PID = 2147483646;
+
+  /** What the harness prints for `agents --json --all`: one background session. */
+  const agentsText = (over = {}) => JSON.stringify([{
+    id: '5e55f00d', cwd: '/work/x', kind: 'background', startedAt: 1796930250829, sessionId: SID, name: 'PLAN-X', pid: process['pid'], state: 'working', ...over,
+  }]);
+
+  /** A registry folder with one open session, started just now, whose recorded pid is gone. */
+  function openSession(extra = {}) {
+    const folder = join(scratch, 'registry-live');
+    putEntry(folder, 'sess-x', {
+      sessionId: SID, pid: GONE_PID, cwd: '/work/x', startedAt: new Date().toISOString(), status: 'open', ...extra,
+    });
+    return folder;
+  }
+
+  /** Swap the fake harness for one that answers `stdout`. */
+  function harnessAnswering(stdout, code = 0) {
+    const file = join(scratch, 'fake-harness', 'answering');
+    fakeHarness(file, harnessCalls, { stdout, code });
+    return file;
+  }
+
+  it('shows "alive" when the harness lists the session, by its session id, with a pid that answers', () => {
+    const folder = openSession();
+    const r = cli(['list', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
+    assert.equal(r.code, 0);
+    assert.equal(r.out, `alive ${SID} /work/x\n`);
+    assert.equal(r.err, '');
+  });
+
+  it('asks the harness for its sessions with one read-only command, and runs nothing else', () => {
+    const folder = openSession();
+    cli(['list', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
+    const calls = harnessCallsMade();
+    assert.ok(calls.length >= 1, 'the harness was asked');
+    for (const argv of calls) assert.deepEqual(argv, ['agents', '--json', '--all']);
+  });
+
+  it('keeps the pid of the entry in --json, not the pid of the process the harness reports, and changes no other field', () => {
+    const folder = openSession({ artifacts: [{ type: 'branch', ref: 'feat/x', at: '2026-12-10T19:30:00.000Z' }] });
+    const entry = JSON.parse(readFileSync(join(folder, 'sess-x.json'), 'utf8'));
+    const r = cli(['list', '--json', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
+    assert.equal(r.code, 0);
+    assert.deepEqual(JSON.parse(r.out), {
+      dir: folder,
+      sessions: [{
+        sessionId: SID, status: 'open', display: 'alive', pid: GONE_PID, cwd: '/work/x', startedAt: entry['startedAt'], endedAt: null,
+        artifacts: [{ type: 'branch', ref: 'feat/x', at: '2026-12-10T19:30:00.000Z' }],
+      }],
+    });
+    assert.deepEqual(Object.keys(JSON.parse(r.out).sessions[0]), ['sessionId', 'status', 'display', 'pid', 'cwd', 'startedAt', 'endedAt', 'artifacts']);
+    assert.equal(r.out, `${JSON.stringify(JSON.parse(r.out), null, 2)}\n`);
+  });
+
+  it('never joins by pid: another session that has the pid of a running process does not make this one alive', () => {
+    const folder = openSession();
+    const text = agentsText({ sessionId: SID_OTHER, name: 'PLAN-OTHER', pid: process['pid'] });
+    const r = cli(['list', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(text) } });
+    assert.equal(r.out, `unknown ${SID} /work/x\n`);
+  });
+
+  it('is not alive for a listed session whose process does not answer, or that has no pid', () => {
+    const folder = openSession();
+    for (const pid of [GONE_PID, null]) {
+      const r = cli(['list', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText({ pid, state: pid === null ? 'done' : 'working' })) } });
+      assert.equal(r.out, `unknown ${SID} /work/x\n`, String(pid));
+    }
+  });
+
+  it('does not show an ended entry as alive, whatever the harness says', () => {
+    const folder = openSession({ status: 'ended', endedAt: new Date().toISOString() });
+    const r = cli(['list', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
+    assert.equal(r.out, `ended ${SID} /work/x\n`);
+  });
+
+  it('falls back to the pid of the entry, in silence, when the harness is absent, fails or prints what it cannot read', () => {
+    const folder = join(scratch, 'registry-fallback');
+    putEntry(folder, 'sess-x', { sessionId: SID, pid: process['pid'], cwd: '/work/x', startedAt: new Date().toISOString(), status: 'open' });
+    const answers = {
+      'a binary that does not exist': join(scratch, 'fake-harness', 'nothing-here'),
+      'a harness that fails': failingHarness,
+      'output that is not JSON': harnessAnswering('this is not json'),
+      'output that is empty': harnessAnswering(''),
+      'output that is not a list': harnessAnswering('{"sessions": []}'),
+    };
+    for (const [label, bin] of Object.entries(answers)) {
+      const r = cli(['list', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: bin } });
+      assert.equal(r.code, 0, label);
+      assert.equal(r.out, `alive ${SID} /work/x\n`, label);
+      assert.equal(r.err, '', `${label}: no warning for a user without a harness`);
+    }
+  });
+
+  it('falls back to "unknown" in silence when the harness cannot be read and the pid of the entry is gone', () => {
+    const folder = openSession();
+    const r = cli(['list', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering('this is not json') } });
+    assert.equal(r.code, 0);
+    assert.equal(r.out, `unknown ${SID} /work/x\n`);
+    assert.equal(r.err, '');
+  });
+
+  it('with --harness none, runs no sub-process at all and uses the pid of the entry', () => {
+    const folder = join(scratch, 'registry-none');
+    putEntry(folder, 'sess-x', { sessionId: SID, pid: process['pid'], cwd: '/work/x', startedAt: new Date().toISOString(), status: 'open' });
+    const r = cli(['list', '--harness', 'none', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText({ pid: GONE_PID })) } });
+    assert.equal(r.code, 0);
+    assert.equal(r.out, `alive ${SID} /work/x\n`);
+    assert.equal(existsSync(harnessCalls), false, 'the fake harness was never run');
+    const gone = cli(['list', '--harness', 'none', '--json', '--dir', openSession()], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
+    assert.equal(JSON.parse(gone.out).sessions[0].display, 'unknown', 'the harness would have said alive; it was not asked');
+    assert.equal(existsSync(harnessCalls), false);
+  });
+
+  it('with a harness that has no adapter, runs nothing either and still lists the registry', () => {
+    const folder = join(scratch, 'registry-other');
+    putEntry(folder, 'sess-x', { sessionId: SID, pid: process['pid'], cwd: '/work/x', startedAt: new Date().toISOString(), status: 'open' });
+    const r = cli(['list', '--harness', 'opencode', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
+    assert.equal(r.code, 0);
+    assert.equal(r.out, `alive ${SID} /work/x\n`);
+    assert.equal(existsSync(harnessCalls), false);
+  });
+
+  it('writes nothing: no state line, no file, whatever the harness answers', () => {
+    const folder = openSession();
+    writeFileSync(join(folder, 'journal.jsonl'), `${JSON.stringify({ schema: 1, ts: '2026-12-10T19:17:00.000Z', event: 'launched', name: 'PLAN-X', sessionId: SID, state: 'idle' })}\n`);
+    const before = snapshot(folder);
+    const r = cli(['list', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
+    assert.equal(r.code, 0);
+    assert.deepEqual(snapshot(folder), before);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+describe('list (command line): stdout closed early', () => {
+  it('exits 0 and prints nothing on stderr when the reader of the pipe stops after the first line', () => {
+    // Enough output to fill the pipe: the reader quits while the command still has lines to write.
+    const folder = join(scratch, 'registry-many');
+    mkdirSync(folder);
+    for (let i = 0; i < 4000; i++) {
+      const id = `sess-${String(i).padStart(5, '0')}`;
+      writeFileSync(join(folder, `${id}.json`), JSON.stringify({ sessionId: id, status: 'ended', cwd: `/work/${'x'.repeat(40)}`, startedAt: '2026-01-01T00:00:00.000Z' }));
+    }
+    const script = 'node "$1" list --dir "$2" | head -n 1; echo "exit=${PIPESTATUS[0]}"';
+    const r = spawnSync('bash', ['-c', script, 'bash', SCRIPT, folder], {
+      encoding: 'utf8', env: { ...process.env, MAGCC_SESSIONS_HARNESS_BIN: failingHarness }, timeout: 60000,
+    });
+    assert.equal(r.error, undefined);
+    const lines = r.stdout.split('\n').filter(Boolean);
+    assert.equal(lines.length, 2, r.stdout);
+    assert.match(lines[0], /^ended sess-\d{5} \/work\/x{40}$/);
+    assert.equal(lines[1], 'exit=0');
+    assert.equal(r.stderr, '', 'no stack trace');
   });
 });

@@ -1,0 +1,20 @@
+[
+  {
+    "id": "a1b2c3d4",
+    "cwd": "/work/alpha",
+    "kind": "background",
+    "startedAt": 1796930250641,
+    "sessionId": "a1b2c3d4-0000-4000-8000-0000000000a1",
+    "name": "PLAN-ALPHA",
+    "state": "working"
+  },
+  {
+    "pid": 41002,
+    "cwd": "/work/main",
+    "kind": "interactive",
+    "startedAt": 1796925264950,
+    "sessionId": "0f0f0f0f-0000-4000-8000-0000000000b2",
+    "name": "ORCH-MAIN",
+    "status": "busy"
+  }
+]

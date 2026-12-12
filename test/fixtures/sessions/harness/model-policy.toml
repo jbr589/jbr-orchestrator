@@ -1,0 +1,47 @@
+# model-policy.toml: maps each neutral tier (fast, standard, deep) to a concrete model, per
+# provider. This is the ONLY file allowed to name a real model; agents and commands only ever
+# say "fast", "standard" or "deep". When a provider renames or retires a model, edit here.
+#
+# The ids below are real ids, recorded on 2026-12-06. Model ids age: check your provider's list
+# before relying on them.
+
+default_provider = "anthropic"
+
+# Provider "anthropic": the three tiers exist.
+[tiers.anthropic]
+fast     = "claude-haiku-5-5"
+standard = "claude-sonnet-5-5"
+deep     = "claude-opus-5-5"
+
+# Default reasoning effort per tier. `fast` is deliberately ABSENT: no effort field is emitted
+# for it, so the session default applies. Setting one would be a behaviour change to decide on,
+# not a simple id bump. `deep` is set explicitly because that model's own default is lower.
+[efforts.anthropic]
+standard = "high"
+deep     = "high"
+
+# Provider "github-copilot" (read by the opencode emitter): no top-tier model is available
+# there, so `deep` is not defined and falls back to `standard` (the build reports a WARN).
+[tiers.github-copilot]
+fast     = "github-copilot/claude-haiku-4.5"
+standard = "github-copilot/claude-sonnet-4.5"
+
+[fallbacks.github-copilot]
+deep = "standard"
+
+# Provider "deepseek" (read by the pi emitter, which targets this provider). Only two models
+# are listed, so `deep` falls back to `standard`. Ids were copied from the harness's own model
+# catalogue, not typed from memory.
+[tiers.deepseek]
+fast     = "deepseek-v4-flash"
+standard = "deepseek-v4-pro"
+
+[fallbacks.deepseek]
+deep = "standard"
+
+# pi accepts off|minimal|low|medium|high|xhigh|max, a strict superset of the IR efforts, so the
+# mapping is the identity. `fast` is absent for the same reason as above: whether the flash
+# model honours a thinking level has not been verified, so none is declared.
+[efforts.deepseek]
+standard = "high"
+deep     = "xhigh"

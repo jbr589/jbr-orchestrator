@@ -1,0 +1,29 @@
+[
+  {
+    "id": "a1b2c3d4",
+    "cwd": "/work/alpha",
+    "kind": "background",
+    "startedAt": 1796930250641,
+    "sessionId": "a1b2c3d4-0000-4000-8000-0000000000a1",
+    "name": "PLAN-ALPHA",
+    "state": "stopped"
+  },
+  {
+    "id": "deadbeef",
+    "cwd": "/work/main",
+    "kind": "background",
+    "startedAt": 1796925264000,
+    "sessionId": "deadbeef-0000-4000-8000-0000000000c3",
+    "name": "PLAN-FINISHED",
+    "state": "done"
+  },
+  {
+    "id": "badc0ffe",
+    "cwd": "/work/main",
+    "kind": "background",
+    "startedAt": 1796925264001,
+    "sessionId": "badc0ffe-0000-4000-8000-0000000000c4",
+    "name": "PLAN-BROKEN",
+    "state": "failed"
+  }
+]

@@ -10,7 +10,7 @@ reviewed and ported by hand.
 ## Why
 
 Most "agent setups" are a folder of prompts tied to one tool. This one is a worked example of the
-opposite: seven role-typed agents, six commands, five always-loaded guardrails, a handful of
+opposite: seven role-typed agents, eight commands, five always-loaded guardrails, a handful of
 guard hooks and a session registry, defined in one neutral source and compiled to each target,
 with the losses of each target stated instead of hidden. It shows that `magcc` can produce a real
 orchestrator, not only a toy.
@@ -29,18 +29,18 @@ harness exposes. The opencode output is compiled on `github-copilot` ids and the
 | Part | Content |
 |---|---|
 | Agents (7) | `architect`, `planner` (tier deep); `engineer`, `reviewer`, `test` (tier standard); `scout`, `editor` (tier fast) |
-| Commands (6) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea), `/ask-can-close` (can this session be closed without losing anything?), `/pipeline-run` (run a compiled pipeline step by step) |
+| Commands (8) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea), `/ask-can-close` (can this session be closed without losing anything?), `/pipeline-run` (run a compiled pipeline step by step), `/sessions` (launch, follow and close plan sessions from an orchestrator session), `/handover` (hand the orchestrator role over to the next session) |
 | Guardrails (5) | explicit delegation cap, explicit git target, Node hook bodies, zero drift, sub-agent budget |
-| Hooks (8) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard`; the session registry hooks `session-start`, `session-end`, `artifacts-detect` (see Session registry) |
+| Hooks (9) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard`; the session registry hooks `session-start`, `session-end`, `artifacts-detect` (see Session registry); `report-detect`, which records the reports a launched session sends to the orchestrator (see Running an orchestrator session) |
 | Pipeline (1) | `plan-pipeline` (`setup/pipeline/plan-pipeline.toml`): capture an idea, triage it, write a plan if it is ripe (see Pipelines) |
-| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry (see Session registry). No dependency. |
+| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry and drives orchestrated sessions (`launch`, `status`, `orchestrator`, `verdict`, `close`), with its pure core and harness adapter under `scripts/lib/` (see Session registry and Running an orchestrator session). No dependency. |
 | Docs | `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic; `docs/session-registry.md`: the format of the session registry |
 | Model policy | `setup/model-policy.toml`: the only file that names real models |
 
 ## Requirements
 
 Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.2.0); nothing else
-is installed. jbr-orchestrator 0.3.0 compiles with `@jbr589/magcc` 0.2.0.
+is installed. jbr-orchestrator 0.4.0 compiles with `@jbr589/magcc` 0.2.0.
 
 To actually use the compiled outputs you also need accounts for the providers they are wired to:
 opencode is compiled against the `github-copilot` provider (the ids of `[tiers.github-copilot]`
@@ -80,7 +80,8 @@ setup/                 the source: edit this
 scripts/plan-graph.mjs plan graph validator
 scripts/epic-graph.mjs epic graph and summary table validator
 scripts/token-usage.mjs sub-agent context measure
-scripts/sessions.mjs   session registry reader
+scripts/sessions.mjs   session registry reader and orchestrated sessions tool
+scripts/lib/           its pure core (sessions-core.mjs) and harness adapters (harness/)
 docs/plan-format.md    plan format
 docs/epic-format.md    epic format
 docs/session-registry.md
@@ -101,16 +102,17 @@ Taken from the `WARN` lines printed by `npx magcc build` on this setup, and from
 |---|---|---|---|---|
 | The five guard hooks | yes | no | no | `targets = ["claude-code"]` in each of the five descriptors. The build prints no WARN for this loss: it comes from the descriptors, not from a compiler limit. |
 | Session registry hooks | yes | no | start and end only | `targets = ["claude-code", "pi"]` for `session-start` and `session-end`, `["claude-code"]` for `artifacts-detect`: pi entries have no artifacts, opencode writes no entry (it has no end-of-session event). No WARN: the losses come from the descriptors. On pi the hook bodies are proved by the tests only; the emitted pi extensions are not exercised. |
+| Report events (`report-detect`) | yes | no | no | `targets = ["claude-code"]`: the hook recognises a message to another session by the shape of the tool input, which is specific to that target. No WARN: the loss comes from the descriptor. |
 | Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
 | Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
-| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run`, `epic-run`, `ask-can-close` and `pipeline-run`; pi "carries tier/effort with no equivalent in a prompt template". |
-| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run` (a pi command is a plain prompt template). |
-| Tool allowlist on `/idea` (read and write only) and `/ask-can-close` (read and shell only) | yes | no | no | WARN: opencode "cannot express capabilities" for `idea` and `ask-can-close`; pi WARN for both. |
+| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions` and `handover`; pi "carries tier/effort with no equivalent in a prompt template". |
+| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover` (a pi command is a plain prompt template). |
+| Tool allowlist on `/idea` (read and write only), `/ask-can-close` and `/sessions` (read and shell only), `/handover` (read, write and shell) | yes | no | no | WARN: opencode "cannot express capabilities" for `idea`, `ask-can-close`, `sessions` and `handover`; pi WARN for all four. |
 | Tier `deep` as a distinct model | yes | no | no | WARN: `deep` unavailable for `github-copilot` (opencode, three entities) and for `deepseek` (pi, `architect` and `planner`): both fall back to `standard`. |
 | Default value of the `mode` argument of `/plan-run`, `/epic-run` and `/pipeline-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice for each of the three commands. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
 | Read-only tool allowlist on `reviewer` and `scout` (read, search, shell) | yes | partial | yes | No write or edit tools; the shell is kept for observation, so read-only is not absolute. Claude Code emits `tools: Read, Grep, Glob, Bash` and pi `tools: read, grep, find, bash`. opencode emits `permission: write: deny, edit: deny` but WARN: opencode "cannot express capabilities" for `reviewer` and `scout`, so the rest of the allowlist is not enforced there. |
 
-What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the six commands,
+What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the eight commands,
 and the five guardrails (loaded through `CLAUDE.md`, `AGENTS.md` and `.pi/APPEND_SYSTEM.md`).
 
 What the table means in practice:
@@ -216,13 +218,104 @@ node scripts/sessions.mjs list --json    # the same, as JSON
 node scripts/sessions.mjs list --dir <folder>
 ```
 
-`list` only reads. Its `alive` value is a best effort: it probes the recorded process id, which
-is the parent of the hook process, not necessarily the harness itself. On Claude Code that parent
-is a short-lived shell, so an open session shows as `unknown` (with `status: open` in `--json`)
-rather than `alive`.
+`list` only reads. Its `alive` value comes, on Claude Code, from the harness's own list of running
+sessions, joined to the registry entries by session id; with no adapter for the harness, or when
+its list cannot be read, it falls back on the process id recorded in the entry. That process is
+the parent of the hook, not necessarily the harness, so on a harness that starts hooks through a
+throwaway shell an open session then shows as `unknown`, not `alive`.
 
 `/ask-can-close` answers the question "can I close this session?" from git, the forge and the
 harness's own list of running sub-agents; it does not read the registry.
+
+## Running an orchestrator session
+
+One session can drive others: it launches a plan session in the background, follows it, receives
+its reports and closes it once nothing would be lost. The tool is `scripts/sessions.mjs`; its
+journal and its closing guard are described in `docs/session-registry.md`.
+
+**Requirements.** Claude Code for `launch` and `close` (the only harness adapter; opencode and pi
+are not supported yet, an adapter may come later). `list`, `status` and `verdict` work whatever the
+harness. The repository of the launched session must carry the commands of jbr-orchestrator,
+`/ask-can-close` included: they are emitted by `npx magcc build`. The plan the session works on
+must be a `.agent.md` file inside its worktree.
+
+1. **Start the orchestrator session and name it** (for Claude Code, `claude -n <name>`). Set its
+   address, which every launched session reads again when it writes a report:
+
+   ```sh
+   node <tool>/scripts/sessions.mjs orchestrator --set --name <name>
+   ```
+
+   Run it again at every rename. It refuses a name that two open sessions carry.
+
+2. **Prepare a linked git worktree and the plan** for the session to launch (`git worktree add`;
+   the main worktree is refused), and write the prompt in a file.
+
+3. **Launch.** The first call only checks and prints; nothing is written:
+
+   ```sh
+   node <tool>/scripts/sessions.mjs launch --name <name> --plan <plan>.agent.md \
+     --worktree <worktree> --tier standard --prompt-file <prompt file>
+   ```
+
+   Read the printed command, then run the same call with `--confirm`: the session starts in the
+   background and a `launched` line is appended to the journal. The go to launch is yours, given in
+   the orchestrator session. `/sessions` does these steps for you and waits for that go.
+
+   *Interactive variant (not supported by the tool).* You can instead run the printed command
+   without its background option, in a new terminal tab. That session can send reports, but the tool
+   neither tracks it as managed nor can it give a verdict or close it: you close it yourself.
+
+4. **Reports.** The tool appends a fixed suffix to the prompt: the session rereads the
+   orchestrator address each time it writes, sends its report as a message to that session with
+   the messaging tool of its harness, and does not close itself. On Claude Code, the
+   `report-detect` hook recognizes the message and appends a `report` event (session, destination,
+   first line scrubbed) to the journal. Without inter-session messages (opencode, pi), the
+   orchestrator reads the session's artifacts and the status of its plan instead.
+
+5. **Follow.** `status` prints the orchestrator address, each launched session with its state and
+   artifacts, and the live sessions the journal does not know (`unmanaged`, never closable).
+   `list` shows the registry entries.
+
+6. **End of plan.** In the plan session, run `/ask-can-close`, then record its verdict:
+
+   ```sh
+   node <tool>/scripts/sessions.mjs verdict --name <name> --closable   # or --remaining
+   ```
+
+   The orchestrator never records it in its place.
+
+7. **Close.** Ask the guard first, which writes and stops nothing, then close:
+
+   ```sh
+   node <tool>/scripts/sessions.mjs close <name> --check
+   node <tool>/scripts/sessions.mjs close <name>
+   ```
+
+   The guard collects its facts at that moment and fails closed: unfinished plan, open merge
+   request, dirty worktree, unpushed commits, missing or stale verdict, or any unreadable fact is a
+   refusal that names its reason. Closing stops the session and keeps its conversation; nothing is
+   deleted.
+
+8. **Hand over.** `/handover <next name>` collects verified facts (sessions, journal, merge
+   requests, plan statuses) and writes `.magcc/handover-<date>.md`, with a suffix `-2`, `-3` if
+   the day already has one. It prints the sentence that starts the next session and closes and
+   launches nothing. Start the next session under a name **distinct from the outgoing one's**, or
+   close the outgoing one first, then run `orchestrator --set --name <that name>`: the tool refuses
+   an ambiguous name.
+
+### What works where
+
+| Piece | Claude Code | opencode | pi |
+|---|---|---|---|
+| `launch`, `close` | yes | no (adapter to come) | no (adapter to come) |
+| `orchestrator --set` | yes | no | no |
+| `list`, `verdict`, `orchestrator` (read) | yes | yes (no registry entries) | yes (entries without artifacts) |
+| `report-detect` (report events) | yes | no | no |
+| `/sessions`, `/handover`, `/ask-can-close` | yes | commands only, launch and close need Claude Code | commands only, launch and close need Claude Code |
+
+The forge adapters (`gh`, `glab`, and `none` for a local remote) are tested with fake binaries,
+not against a live forge.
 
 ## Pipelines
 

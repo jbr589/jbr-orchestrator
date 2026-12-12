@@ -1,0 +1,10 @@
+id          = "report-detect"
+description = "Recognises, by the shape of the payload (a destination and a message), a message sent to another session by a session that the sessions tool launched, and appends a `report` event (session name, destination, first line scrubbed, at most 200 characters) to the orchestration journal. A sensor that never blocks."
+event       = "post-tool"
+match       = []
+impl        = "impl/report-detect.mjs"
+contract    = "block-on-exit-2"
+# Claude Code only. The shape of the payload (a destination and a message in the input of the tool) is
+# specific to one target, the same reason as for artifacts-detect: the body relies on a payload format.
+# The body names no tool, it recognises the shape. The other targets have neither this payload nor the journal.
+targets     = ["claude-code"]
