@@ -5,6 +5,40 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-15
+
+jbr-orchestrator 0.6.0 compiles with `@jbr589/magcc` 0.2.0.
+
+### Added
+
+- The `workspace-guard` hook gains three rules. From a shared checkout (a project directory whose
+  `.git` is a directory), R1 asks every git command that writes to name its target
+  (`git -C <absolute-path> ...` or `cd <absolute-path> && ...` in the same call) and R2 asks every
+  `glab` or `gh` command that writes to carry `-R` or `--repo`. R3, armed only when a worktree root
+  is configured, keeps `git worktree add` under that root, written in clear.
+- An optional configuration file for the guard, with closed keys (`forgeHost`, `forgeGroup`,
+  `sharedCheckout`, `worktreeRoot`), read from `WORKSPACE_GUARD_CONFIG` or
+  `<XDG_CONFIG_HOME or ~/.config>/magcc/workspace-guard.json`. There is no built-in value; a
+  missing explicit file, an unreadable file, invalid JSON or a refused value fails closed.
+- `docs/workspace-guard.md`: the rules, the configuration, the fail-closed cases and the limits of
+  the guard.
+
+### Changed
+
+- R1 and R2 are active by default in a shared checkout, with no configuration: an agent that relied
+  on the directory inherited from an earlier call is now refused there and told how to name its
+  target. Linked worktrees are not affected.
+- The `workspace-guard` hook is one body for all its rules; it reads abbreviated long options of
+  `git push` and of wrappers, option clusters of wrappers (`env -iC/x`) and the split string of
+  `env -S`.
+- The guard fails closed in more cases: `--namespace` counts as a redirected repository, a push
+  whose refspec is computed (`$VAR`) or whose branch is unknown after a `git checkout` it does not
+  understand is refused, and so is any git command that runs an alias declared on the command line.
+- The `explicit-git-target` guardrail states the same rules as the hook, including forge commands
+  and the worktree root.
+- `scripts/monitor.mjs` and `docs/session-registry.md` say when the background monitor stays silent
+  and how it starts without a cursor; a monitor test no longer depends on CPU scheduling.
+
 ## [0.5.0] - 2026-12-15
 
 jbr-orchestrator 0.5.0 compiles with `@jbr589/magcc` 0.2.0.

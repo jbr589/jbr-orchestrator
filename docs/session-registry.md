@@ -856,8 +856,15 @@ output, nothing written).
 | Source | Line | Left out when |
 |---|---|---|
 | the journal of the forge watcher (only the complete lines added since the last pass) | `WATCHER <project> !<change> <verdict> <sha8 \| cause \| -> <url \| ->` (the commit only for `merged`) | the subscriber of the verdict is not the orchestrator. If the registry cannot be read (a bad line, or no registry) every verdict is **kept**, with a `warning:` for a bad line: a lost verdict costs more than a wake |
-| the list of the harness (`claude agents --json --all`, read again every 20 seconds, and once per pass) | `OPENED <name>` for a session that came into the list, `CLOSED <name>` for one that left it | `OPENED` for a session the journal says it launched; `CLOSED` for a session the journal closed less than 60 seconds ago. A list that cannot be read is a `warning:`, not an empty list: nobody is said to be closed |
+| the list of the harness (`claude agents --json --all`, read every 20 seconds in background mode and once with `--once`) | `OPENED <name>` for a session that came into the list, `CLOSED <name>` for one that left it | `OPENED` for a session the registry says it launched; `CLOSED` for a session the registry closed less than 60 seconds ago. A list that cannot be read is a `warning:`, not an empty list: nobody is said to be closed |
 | the transcript of the orchestrator (the session of its last `orchestrator` line) | `CONTEXT <n>k (threshold <s>k)`, last | the context is not above the threshold |
+
+**When to expect silence.** The monitor compares session IDs between list reads. A worker that
+finishes or goes idle while it is still listed produces no `CLOSED` line. The monitor does not relay
+direct messages or emit a line for registry `report` entries or `closable` verdicts. For example, a
+tool-launched worker can finish on a local remote and deliver its report directly while the monitor
+keeps waiting: there is no forge verdict, its launch is filtered, and a recent close by the tool is
+filtered too. Use the direct message channel for the report.
 
 The context is the input, the cache read and the cache written of the **last call of the main
 conversation**; a sub-agent call and a `<synthetic>` message are not calls, and the output tokens
@@ -867,13 +874,15 @@ grouping and no trailing zero: `250k`, `200.001k`. A `CONTEXT` line only **rides
 context with nothing else to say is not a batch, and `/overview` is the way to check it at any time.
 A transcript that cannot be read gives the batch without the line, with a `warning:`.
 
-**State.** `monitor/cursor.json` (replaced) says where the last pass stopped. Without it, the monitor
-**arms itself at the present end** of what it reads and prints nothing; an invalid one is the same
-with a `warning:`: what was there is never replayed. `monitor/batches.jsonl` (appended) gets one
-line per printed batch, `{ ts, emitted: true, retained, dropped }`, the two objects counting by
-cause what was kept and what was left out; a pass that only left things out is not a batch. For
-tests, `MAGCC_MONITOR_TEST_POLL_MS` replaces the pause between two passes and the time between two
-reads of the list of the harness.
+**State.** `monitor/cursor.json` (replaced) says where the last pass stopped. If it is missing or
+invalid, the monitor starts at the current end of the watcher journal and takes the current session
+list as its baseline. That snapshot produces no output: a session already on the list does not
+produce `OPENED`, and existing watcher verdicts are not replayed. An invalid cursor also gives a
+`warning:`. `monitor/batches.jsonl` (appended) records `{ ts, emitted, retained, dropped }` when a
+batch is printed or a `--once` pass only filters events. A background monitor with only filtered
+events keeps waiting; it records those counts if it later prints a batch. For tests,
+`MAGCC_MONITOR_TEST_POLL_MS` replaces the pause between two passes and the time between two reads of
+the list of the harness.
 
 ```console
 $ node scripts/monitor.mjs --once

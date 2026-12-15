@@ -1,5 +1,5 @@
 id          = "workspace-guard"
-description = "Best-effort guard against agent mistakes, not a security boundary. Checks common forms of force or mirror pushes and commits or pushes aimed at main or master."
+description = "Best-effort guard against agent mistakes, not a security boundary. Blocks force or mirror pushes, commits and pushes aimed at main or master, git and forge writes without an explicit target from a shared checkout, and (when a worktree root is configured) worktrees created outside it."
 event       = "pre-tool"
 match       = ["shell"]
 impl        = "impl/workspace-guard.mjs"

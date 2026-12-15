@@ -21,14 +21,26 @@ import { markerPath } from '../setup/hooks/impl/lib/plan-marker.mjs';
 
 const impl = (name) => fileURLToPath(new URL(`../setup/hooks/impl/${name}.mjs`, import.meta.url));
 
-/** Run a hook entry point with a raw stdin text. */
+/**
+ * Run a hook entry point with a raw stdin text, in a hermetic environment: HOME and
+ * XDG_CONFIG_HOME point into a throwaway directory, and nothing that selects a guard
+ * configuration or a project directory (nor a git redirection) is inherited from the parent.
+ * A test that wants one passes it in `env`.
+ */
 function runHook(name, stdin, env = {}) {
-  const r = spawnSync(process.execPath, [impl(name)], {
-    input: stdin,
-    encoding: 'utf8',
-    env: { ...process.env, ...env },
-  });
-  return { code: r.status, out: r.stdout, err: r.stderr };
+  const home = mkdtempSync(join(tmpdir(), 'hook-home-'));
+  const inherited = { ...process.env };
+  for (const key of ['WORKSPACE_GUARD_CONFIG', 'CLAUDE_PROJECT_DIR', 'GIT_DIR', 'GIT_WORK_TREE']) delete inherited[key];
+  try {
+    const r = spawnSync(process.execPath, [impl(name)], {
+      input: stdin,
+      encoding: 'utf8',
+      env: { ...inherited, HOME: home, XDG_CONFIG_HOME: join(home, 'xdg'), ...env },
+    });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -695,9 +707,43 @@ describe('workspace-guard', () => {
     });
 
     it('exits 0 for the happy path', () => {
-      const r = runHook('workspace-guard', stdin('git push origin feat/x'));
+      // The temporary directory has no `.git` directory, so the guard treats it as a shared
+      // checkout: the push must carry an explicit absolute target.
+      const r = runHook('workspace-guard', stdin(`git -C ${tmpdir()} push origin feat/x`));
       assert.equal(r.code, 0);
       assert.equal(r.err, '');
+    });
+
+    it('exits 0 for a mutation without a target from a linked worktree', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'hook-linked-'));
+      try {
+        writeFileSync(join(dir, '.git'), 'gitdir: /nonexistent\n'); // a worktree has a `.git` file
+        const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git add notes' }, cwd: dir });
+        const r = runHook('workspace-guard', payload);
+        assert.equal(r.code, 0);
+        assert.equal(r.err, '');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('does not inherit a guard configuration or a project directory from the parent process', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'hook-inherit-'));
+      const saved = { config: process.env.WORKSPACE_GUARD_CONFIG, project: process.env.CLAUDE_PROJECT_DIR };
+      try {
+        writeFileSync(join(dir, '.git'), 'gitdir: /nonexistent\n');
+        process.env.WORKSPACE_GUARD_CONFIG = join(dir, 'no-such-config.json'); // would exit 2 if inherited
+        process.env.CLAUDE_PROJECT_DIR = join(dir, 'no-such-project'); // would read as a shared checkout
+        const payload = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git add notes' }, cwd: dir });
+        const r = runHook('workspace-guard', payload);
+        assert.equal(r.code, 0, r.err);
+      } finally {
+        for (const [name, value] of [['WORKSPACE_GUARD_CONFIG', saved.config], ['CLAUDE_PROJECT_DIR', saved.project]]) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it('SY-03: refuses unreadable input', () => {

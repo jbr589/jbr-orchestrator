@@ -6,9 +6,9 @@
 // It is started in the background; it ENDS at its first batch, and its output wakes the orchestrator, which starts it
 // again. Output, one batch in one write, in this order:
 //   WATCHER <project> !<change> <verdict> <sha8 | cause | -> <url | ->   a verdict of the forge watcher, for the orchestrator
-//   OPENED <name>                                                        a session that came into the list of the harness
-//   CLOSED <name>                                                        a session that left it
-//   CONTEXT <n>k (threshold <s>k)                                        last, when the context of the orchestrator is above the threshold
+//   OPENED <name>                                                        a session that appeared in the harness list
+//   CLOSED <name>                                                        a session that disappeared from the harness list
+//   CONTEXT <n>k (threshold <s>k)                                        added to a batch when the context is above the threshold
 //
 // What it reads
 //   the journal of the forge watcher    <state>/forge-watch/journal.jsonl   only the complete lines added since the last pass
@@ -21,9 +21,14 @@
 // registry closed less than 60 seconds ago; a verdict for another subscriber than the orchestrator. A registry that
 // cannot be read keeps every verdict, with a warning.
 //
+// A session finishing work or becoming idle while still listed does not trigger a batch. Direct session messages,
+// registry `report` entries, and `closable` verdicts do not trigger one either. Expect a worker's report through the
+// direct message channel. Without a retained watcher verdict or list change, the background monitor keeps waiting.
+//
 // State (see lib/state-dir.mjs; the folder 0700, the files 0600)
-//   monitor/cursor.json     replaced   where the last pass stopped. Absent or invalid (with a warning): the monitor arms
-//                                      itself at the present end of what it reads and prints nothing.
+//   monitor/cursor.json     replaced   where the last pass stopped. With no valid cursor, the monitor starts at the end
+//                                      of the watcher journal and uses the current session list as its baseline. It
+//                                      prints nothing for that baseline. An invalid cursor gives a warning.
 //   monitor/batches.jsonl   appended   one line per batch: { ts, emitted, retained, dropped } (counts by cause)
 //
 //   --once       one pass, now: the lines that are ready are printed, then the monitor ends (even with none)

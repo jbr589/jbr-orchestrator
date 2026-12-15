@@ -81,6 +81,12 @@ const argv = process.argv.slice(2);
 fs.appendFileSync(path.join(dir, 'calls.log'), JSON.stringify(argv) + '\\n');
 if (fs.existsSync(path.join(dir, 'fail'))) process.exit(1);
 if (argv[0] === 'agents') {
+  const pending = path.join(process.env.MAGCC_STATE_DIR, 'next-verdict.json');
+  if (fs.existsSync(pending)) {
+    const { journal, line } = JSON.parse(fs.readFileSync(pending, 'utf8'));
+    fs.appendFileSync(journal, line);
+    fs.unlinkSync(pending);
+  }
   try { process.stdout.write(fs.readFileSync(path.join(dir, 'agents.json'), 'utf8')); } catch { process.stdout.write('[]'); }
   process.exit(0);
 }
@@ -126,8 +132,8 @@ function environment(env = {}) {
   for (const [key, value] of Object.entries(full)) if (value === undefined) delete full[key];
   return full;
 }
-function run(args, { env = {}, timeout = 60_000 } = {}) {
-  const r = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8', env: environment(env), cwd: tmp, timeout });
+function run(args, { env = {}, nodeArgs = [], timeout = 60_000 } = {}) {
+  const r = spawnSync(process.execPath, [...nodeArgs, SCRIPT, ...args], { encoding: 'utf8', env: environment(env), cwd: tmp, timeout });
   return { code: r.status, out: r.stdout, err: r.stderr, error: r.error };
 }
 
@@ -547,20 +553,13 @@ describe('the window and the batches', () => {
   const nonEmpty = (text) => text.split('\n').filter(Boolean);
   function start(args, env = { MAGCC_MONITOR_TEST_POLL_MS: '40' }) {
     const child = spawn(process.execPath, [SCRIPT, ...args], { env: environment(env), cwd: tmp, stdio: ['ignore', 'pipe', 'pipe'] });
-    const seen = { out: '', err: '', exitedAt: null };
+    const seen = { out: '', err: '' };
     child.stdout.on('data', (chunk) => { seen.out += chunk; });
     child.stderr.on('data', (chunk) => { seen.err += chunk; });
-    const exited = new Promise((resolve) => child.on('close', (code) => { seen.exitedAt = monotonicMs(); resolve(code); }));
+    const exited = new Promise((resolve) => child.on('close', resolve));
     return { child, seen, exited };
   }
   const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const callsOfTheHarness = () => (existsSync(join(harnessDir, 'calls.log')) ? readFileSync(join(harnessDir, 'calls.log'), 'utf8').split('\n').filter(Boolean).length : 0);
-  /** Waits for a sign that the monitor is in its loop: its first pass asks the harness for the list (after reading the journal). */
-  async function inItsLoop(callsBefore) {
-    const limit = monotonicMs() + 20_000;
-    while (callsOfTheHarness() <= callsBefore && monotonicMs() < limit) await pause(20);
-    assert.ok(callsOfTheHarness() > callsBefore, 'the monitor never started its loop');
-  }
 
   it('without --once it waits for the first line, prints the batch, and ends', async () => {
     appendTo(paths().registry, [orchestrator()]);
@@ -575,25 +574,33 @@ describe('the window and the batches', () => {
     assert.equal(code, 0, m.seen.err);
     assert.equal(m.seen.out, `${MERGED_LINE}\n`);
   });
-  it('the window groups what comes together: the batch leaves the window after its first line', async () => {
+  it('the window groups what comes together: the batch leaves the window after its first line', () => {
     appendTo(paths().registry, [orchestrator()]);
     arm();
-    const callsBefore = callsOfTheHarness();
-    const m = start(['--window', '4']);
-    await inItsLoop(callsBefore);
-    const firstAt = monotonicMs();
     appendTo(paths().journal, [verdict({ id: 'w-00000001', change: 7 })]);
-    await pause(2_000);
-    assert.equal(m.child.exitCode, null, 'the window is still open');
-    assert.equal(m.seen.out, '');
-    appendTo(paths().journal, [verdict({ id: 'w-00000002', change: 8 })]);
-    const code = await Promise.race([m.exited, pause(10_000).then(() => 'timeout')]);
-    if (code === 'timeout') m.child.kill('SIGKILL');
-    assert.equal(code, 0, m.seen.err);
-    assert.equal(m.seen.out, `${MERGED_LINE}\nWATCHER team/tool !8 merged ${MERGE.slice(0, 8)} ${MR_URL}\n`);
-    const waited = m.seen.exitedAt - firstAt;
-    assert.ok(waited >= 3_800, `the batch came ${waited} ms after its first line`);
-    assert.ok(waited < 5_000, `the window runs from the FIRST line, a later line does not push it back: the batch came ${waited} ms after it`);
+    // The harness adds the second verdict after the first pass reads the journal.
+    writeFileSync(join(stateDir, 'next-verdict.json'), JSON.stringify({
+      journal: paths().journal,
+      line: toText([verdict({ id: 'w-00000002', change: 8 })]),
+    }));
+    // Each completed harness call advances the child clock by 2 s, independent of CPU scheduling.
+    const calls = join(harnessDir, 'calls.log');
+    const armedCalls = linesOf(calls).length;
+    const clock = `
+      import { readFileSync } from 'node:fs';
+      Date['now'] = () => {
+        const polls = readFileSync(${JSON.stringify(calls)}, 'utf8').trimEnd().split('\\n').length - ${armedCalls};
+        return Date.parse('2026-01-01T00:00:00Z') + polls * 2_000;
+      };
+    `;
+    const r = run(['--window', '4'], {
+      env: { MAGCC_MONITOR_TEST_POLL_MS: '40' },
+      nodeArgs: [`--import=data:text/javascript,${encodeURIComponent(clock)}`],
+    });
+    assert.equal(r.code, 0, r.error ?? r.err);
+    assert.equal(r.out, `${MERGED_LINE}\nWATCHER team/tool !8 merged ${MERGE.slice(0, 8)} ${MR_URL}\n`);
+    const [batch] = objectsOf(paths().batches);
+    assert.equal(batch['ts'], '2026-01-01T00:00:04.000Z', 'the second verdict does not extend the first deadline');
     appendTo(paths().journal, [verdict({ id: 'w-00000003', change: 9 })]);
     assert.equal(run(['--once']).out, `WATCHER team/tool !9 merged ${MERGE.slice(0, 8)} ${MR_URL}\n`, 'what came after the batch is for the next one');
   });
