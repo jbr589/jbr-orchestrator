@@ -20,7 +20,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SUMMARY_MAX = 200;
-const CONTROL_G = /[\u0000-\u001f\u007f]/g;
+const CONTROL_G = /[\u0000-\u001f\u007f-\u009f]/g;
 
 // Reduced scrub: API keys of a known prefix, tokens of the JWT form, home folders, e-mail addresses.
 const SECRET_RES = [
@@ -32,20 +32,29 @@ const SECRET_RES = [
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
   /\bsk-(?:proj|ant|admin|svcacct|or-v1)-[A-Za-z0-9_-]{20,}/g,
   /\bsk-[A-Za-z0-9]{20,}\b/g,
+  /\bnpm_[A-Za-z0-9]{36,}\b/g,
+  /\bAIza[A-Za-z0-9_-]{35,}/g,
+  /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{16,}/g,
   /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
 ];
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._-]{16,}\b/g;
+const BASIC_RE = /\b(Authorization:[^\S\r\n]*Basic)[^\S\r\n]+[A-Za-z0-9+/=]+/gi;
+const PASSWORD_RE = /(\b(?:password|passwd|pwd)\s*=\s*)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s&;]+)/gi;
+const URL_USERINFO_RE = /(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s?#@]+@/gi;
 const HOME_RE = /\/(?:home|Users)\/[A-Za-z0-9_.-]+/g;
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const WINDOWS_HOME_RE = /\b[A-Z]:\\Users\\[^\\\r\n"<>|?*]+/gi;
+const EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 const isObj = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasText = (value) => typeof value === 'string' && value.trim() !== '';
 
 function scrub(text) {
-  let out = text;
+  let out = text.replace(URL_USERINFO_RE, '$1[secret]@')
+    .replace(BASIC_RE, '$1 [secret]')
+    .replace(PASSWORD_RE, '$1[secret]');
   for (const re of SECRET_RES) out = out.replace(re, '[secret]');
   out = out.replace(BEARER_RE, 'Bearer [secret]');
-  return out.replace(HOME_RE, '~').replace(EMAIL_RE, '[email]');
+  return out.replace(HOME_RE, '~').replace(WINDOWS_HOME_RE, '~').replace(EMAIL_RE, '[email]');
 }
 
 const flat = (text) => scrub(text).replace(CONTROL_G, ' ').trim();
@@ -91,7 +100,7 @@ function reportLine(payload, lines) {
     event: 'report',
     name: launch['name'].replace(CONTROL_G, ' ').trim(),
     sessionId: sender,
-    to: flat(to),
+    to: flat(to).slice(0, SUMMARY_MAX),
     summary: summaryOf(message),
   };
   if (hasText(launch['ref'])) report['ref'] = launch['ref'].replace(CONTROL_G, ' ').trim();
@@ -106,8 +115,8 @@ export function evaluate(payload) {
     const file = journalFile();
     const report = reportLine(payload, readLines(file));
     if (report) {
-      mkdirSync(dirname(file), { recursive: true });
-      appendFileSync(file, `${JSON.stringify(report)}\n`, 'utf8');
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      appendFileSync(file, `${JSON.stringify(report)}\n`, { encoding: 'utf8', mode: 0o600 });
     }
   } catch {
     // A sensor never blocks.

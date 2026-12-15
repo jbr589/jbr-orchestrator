@@ -2,7 +2,6 @@
 id: handover
 description: "Hand over the orchestrator session: collect verified facts (sessions of the harness, journal, merge requests, plan statuses), write a dated handover file in the current repository, and print the sentence that starts the next session, without closing or launching anything."
 tier: standard
-capabilities: [read, write, shell]
 args:
   - { name: next_name, required: false }
 ---

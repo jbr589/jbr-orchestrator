@@ -2,7 +2,6 @@
 description: "Hand over the orchestrator session: collect verified facts (sessions of the harness, journal, merge requests, plan statuses), write a dated handover file in the current repository, and print the sentence that starts the next session, without closing or launching anything."
 model: sonnet
 effort: high
-allowed-tools: Read, Write, Bash
 ---
 <!-- Generated from setup/commands/handover.md — do not edit by hand. -->
 

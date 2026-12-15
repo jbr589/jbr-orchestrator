@@ -5,6 +5,71 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-15
+
+jbr-orchestrator 0.5.0 compiles with `@jbr589/magcc` 0.2.0.
+
+### Added
+
+- A forge watcher, `scripts/forge-watch.mjs`: a daemon (`serve`) that only reads the forge, one
+  request per change and per round, and writes one verdict per subscription (`merged`, `failed`,
+  `closed`, `not-found`, `expired`); `subscribe`, `wait <id>` (it reads local files and exits with
+  the code of the verdict, or `2` when the watcher is silent), `list` and `remove`. Adapters for
+  `glab` and `gh` under `scripts/lib/forge/`; no merge is ever made or armed by the tool. The state
+  lives in its own folder (`MAGCC_STATE_DIR`, else `$XDG_STATE_HOME/jbr-orchestrator`).
+- `scripts/monitor.mjs`: started in the background by the orchestrator, it prints one batch (a
+  verdict addressed to the orchestrator, a session that opened or left, a context above the
+  threshold) and ends, so that its output wakes the orchestrator instead of a poll.
+- `scripts/overview.mjs` and the `/overview` command: one page with the orchestrator address, the
+  size of its context (`handover due` above a threshold), the sessions, the linked worktrees, the
+  plans on the base branch and the sessions to close.
+- `close-and-clean` in `scripts/sessions.mjs`: closes a session whose work is merged, then removes
+  its own worktree and local branch, behind a guard of its own that fails closed (the only gesture
+  of the tool that deletes; it never touches a remote branch). A `cleaned` event in the journal.
+- `scripts/task-cost.mjs` and its price table `scripts/task-cost-prices.json`: what one session
+  cost, at the public API price, with a lower bound when a model has no price; `close-and-clean`
+  quotes the same figure.
+- A shared reader of Claude Code transcripts, `scripts/lib/harness/claude-code-transcript.mjs`,
+  used by the monitor, the overview and the task cost.
+- README: "Economical orchestrator". `docs/session-registry.md`: the contract of each new tool,
+  with an example of its output.
+
+### Changed
+
+- The fixed suffix that `launch` adds to a session prompt asks for one report of 8 lines at most as
+  soon as the change is open, in a fixed format, and for no progress message after it. The session
+  then subscribes to the merge of its change with the forge watcher and waits for the verdict in
+  the background; the suffix tells what each outcome means, including a silent watcher.
+- `/sessions` also drives `close-and-clean`, `forge-watch` and `monitor`.
+- This release also ships a hardening of the hooks and of the session tools that landed after 0.4.0
+  and was never published on its own; the next bullets describe it.
+- The `workspace-guard` hook fails closed: input it cannot read as a shell command, and a commit or
+  push whose current branch it cannot determine, are refused instead of let through. It looks
+  through more command wrappers (`timeout`, `xargs`, `setsid`, among others) and shells (`ksh`,
+  `fish`), and it refuses a push or commit whose repository is opaque or redirected (a directory
+  that needs shell expansion, `--git-dir`, `--work-tree`, an inherited `GIT_DIR`), an alias declared
+  on the command line, and a `--mirror` push. Its description now says what it is: a best-effort
+  guard against agent mistakes, not a security boundary.
+- `/sessions`, `/handover` and `/ask-can-close` no longer carry a blanket shell pre-approval.
+  `/pipeline-run` and the README call the local compiler with `npm exec --no -- magcc ...`,
+  which never downloads a compiler.
+- The `plan-gate` hook also covers `MultiEdit` and `NotebookEdit`, and resolves relative paths. Its
+  marker now lives in a per-user private folder under the temporary folder, under a name keyed
+  locally per session; a symbolic link never unlocks the gate, and the block message tells how to
+  recreate the marker as a regular file.
+- Session storage is private on POSIX: new registry folders are `0700`, new entries and journals
+  are `0600`, and the files the hooks write are replaced atomically under unpredictable names.
+- What the hooks persist is bounded and scrubbed. A recorded artifact reference is trimmed, has its
+  control characters replaced and is cut at 2048 characters; the 100 newest artifacts are kept. The
+  `report` summary and destination are scrubbed of more secrets (npm, Google API and payment keys,
+  `Basic` credentials, `password=` values, credentials inside a URL, Windows home folders) before
+  being cut at 200 characters.
+- Control characters are neutralised in the human-readable output of `scripts/sessions.mjs`
+  (messages, warnings, the commands it prints for you to run).
+- The close guard is kept when the artifact history is incomplete: a session entry now carries
+  `artifactsIncomplete` when its list overflowed or a branch or worktree reference could not be
+  stored exactly, and `close` refuses such a session with `facts-unreadable`.
+
 ## [0.4.0] - 2026-12-12
 
 jbr-orchestrator 0.4.0 compiles with `@jbr589/magcc` 0.2.0.
@@ -56,7 +121,7 @@ jbr-orchestrator 0.3.0 compiles with `@jbr589/magcc` 0.2.0.
   their repository, with `glab -R` or `gh -R`.
 - `/pipeline-run` and the `plan-pipeline` pipeline (`setup/pipeline/plan-pipeline.toml`, compiled
   into `pipelines/`): capture an idea, triage it, write a plan if it is ripe, one step at a time,
-  through `npx magcc pipeline-run`.
+  through `npm exec --no -- magcc pipeline-run`.
 
 ## [0.2.0] - 2026-12-11
 

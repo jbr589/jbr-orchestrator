@@ -1,8 +1,8 @@
 id          = "plan-gate"
 description = "Blocks writing docs/plans/plan-*.md unless /plan-action or /plan-run, or a command that runs an epic, was invoked in the last 30 minutes, which forces plan drafting and plan execution through those commands. The block message names the escape hatch."
 event       = "pre-tool"
-# Edit is covered as well as Write: a gate that only watches Write is bypassed by an edit.
-match       = ["write", "edit"]
+# Claude-specific editing tools are named explicitly alongside the portable selectors.
+match       = ["write", "edit", "MultiEdit", "NotebookEdit"]
 impl        = "impl/plan-gate.mjs"
 contract    = "block-on-exit-2"
 # Real runtime coupling the compiler cannot see: plan-gate only unlocks through the marker

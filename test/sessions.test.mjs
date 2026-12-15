@@ -111,6 +111,25 @@ function putEntry(folder, key, entry) {
   writeFileSync(join(folder, `${key}.json`), JSON.stringify(entry));
 }
 
+it('SY-16: list escapes terminal controls in text and preserves the values in JSON', () => {
+  const cwd = '/work/example\u001b\u0007\u009b\nnext';
+  putEntry(process.env.MAGCC_SESSIONS_DIR, 'example', { sessionId: 'example', cwd, status: 'ended' });
+  const text = cli(['list', '--harness', 'none']);
+  assert.equal(text.code, 0);
+  assert.match(text.out, /\/work\/example\?\?\?\?next\n$/);
+  const json = cli(['list', '--harness', 'none', '--json']);
+  assert.equal(JSON.parse(json.out).sessions[0].cwd, cwd);
+});
+
+it('SY-16: warning values cannot introduce terminal controls or extra lines', () => {
+  putEntry(process.env.MAGCC_SESSIONS_DIR, 'example', {
+    sessionId: 'example\u0007\nother', status: 'ended', artifacts: [null],
+  });
+  const result = cli(['list', '--harness', 'none']);
+  assert.equal(result.code, 0);
+  assert.equal(result.err, 'warning: session example??other: an artifact is not an object, discarded\n');
+});
+
 /** Names and contents of every file of a folder, to prove a command did not change anything. */
 function snapshot(folder) {
   const out = {};

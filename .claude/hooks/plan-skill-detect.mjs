@@ -3,16 +3,14 @@
 //
 // Complements plan-prompt-detect: when an agent invokes the `plan-action`, `plan-run` or
 // `epic-run` command through the skill tool (instead of the user typing it), drop the same
-// marker. It never blocks (exit 0). This repository does not ship `epic-run`: a setup built on
-// it that adds a command of that name gets the same marker.
+// marker. It never blocks (exit 0).
 //
 // Contract: `evaluate(payload, { dir })` reads `payload.tool_input.skill`; the marker is written
 // when it equals `plan-action`, `plan-run` or `epic-run`, or ends with `:plan-action`,
 // `:plan-run` or `:epic-run`. Always returns `{ block: false }`.
 
-import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { markerPath } from './lib/plan-marker.mjs';
+import { writeMarker } from './lib/plan-marker.mjs';
 
 const ARMING = ['plan-action', 'plan-run', 'epic-run'];
 
@@ -22,7 +20,7 @@ const arms = (skill) =>
 export function evaluate(payload, opts = {}) {
   if (arms(payload?.tool_input?.skill)) {
     try {
-      writeFileSync(markerPath(payload, opts.dir), '');
+      writeMarker(payload, opts.dir);
     } catch {
       // Could not arm the marker: not worth blocking anything.
     }

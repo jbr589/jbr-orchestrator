@@ -30,7 +30,7 @@ the compiler's command line (`--init` and `--set`). Never a source file, never
 ## Args
 
 - `$1` (`$1`, required): id of the pipeline (`pipelines/<id>.json`, emitted at build time
-  from `setup/pipeline/<id>.toml`). If that file is missing, run `npx magcc build` first.
+  from `setup/pipeline/<id>.toml`). If that file is missing, run `npm exec --no -- magcc build` first.
 - `$2` (`$2`, optional): `exec` (default) or `dry-run` for a preview that dispatches nothing
   and writes nothing.
 
@@ -38,11 +38,11 @@ the compiler's command line (`--init` and `--set`). Never a source file, never
 
 ### 1. Validate the pipeline
 
-Run `npx magcc pipeline-run --json $1` and read the JSON it prints (`{ ok, id, order,
+Run `npm exec --no -- magcc pipeline-run --json $1` and read the JSON it prints (`{ ok, id, order,
 nodes, state:{schema,current}, problems }`). It is a data query, not a gate: it exits 0 even when
 `ok` is `false`. **Stop** before any dispatch if:
 - the exit code is not 0 (invocation error);
-- the JSON says `"ok": false`: pipeline not found under `pipelines/` (run `npx magcc build`),
+- the JSON says `"ok": false`: pipeline not found under `pipelines/` (run `npm exec --no -- magcc build`),
   invalid JSON, or a pipeline containing a node outside the supported set (`parallel`, `join` and
   `hook` nodes are refused outright).
 
@@ -58,7 +58,7 @@ dispatch, no state write (no `--init`).
 
 ### 3. Initialize the state
 
-`npx magcc pipeline-run --init $1` (re)writes `.magcc/pipeline-$1.state` with
+`npm exec --no -- magcc pipeline-run --init $1` (re)writes `.magcc/pipeline-$1.state` with
 the default values of the state schema (`state.schema`).
 
 ### 4. Walk the graph
@@ -68,7 +68,7 @@ on every `--step` call (loops included); if the counter reaches `MAX_ITERS` befo
 pipeline, **stop** with an explicit message (bound reached, never an infinite loop). At each
 iteration:
 
-- `npx magcc pipeline-run --step $1 --from <cursor>`, then read
+- `npm exec --no -- magcc pipeline-run --step $1 --from <cursor>`, then read
   `{ ok, kind, dispatch, next, edge?, terminal, unmatched?, problems? }`.
 - `"ok": false` (for example an unknown node): **stop**, show `problems` as they are.
 - `kind = "control"`: this is the `start` node (nothing to dispatch). Move the cursor to
@@ -79,7 +79,7 @@ iteration:
   command), on its declared neutral tier, through the harness's native sub-agent mechanism (in
   parallel if it allows it natively, otherwise one after the other; note the limit in the trace
   when it applies). The dispatched node may record a result in the state, observable by the
-  branches that follow, with `npx magcc pipeline-run --set $1 <key>=<value>` (the write
+  branches that follow, with `npm exec --no -- magcc pipeline-run --set $1 <key>=<value>` (the write
   is validated: closed vocabulary, a value outside the enum is warned about and discarded). Then
   move the cursor to `next`.
 - `kind = "branch"`: the routing is **already resolved** by `--step` (the edge whose `condition`

@@ -2,7 +2,6 @@
 id: ask-can-close
 description: "Answer \"can I kill THIS session?\": probe what this very session spawned (agents, worktrees, branches, merge requests, plans, notes) and give a verdict: safe to close, or the list of what is left and what to do about it."
 tier: standard
-capabilities: [read, shell]
 args:
   - { name: scope, required: false }
 ---

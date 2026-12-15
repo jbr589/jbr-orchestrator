@@ -1,0 +1,5 @@
+[
+  { "id": 301, "name": "lint", "status": "success", "allow_failure": false, "web_url": "https://git.example.com/team/tool/-/jobs/301" },
+  { "id": 305, "name": "verify", "status": "failed", "allow_failure": false, "web_url": "https://git.example.com/team/tool/-/jobs/305" },
+  { "id": 303, "name": "optional-scan", "status": "failed", "allow_failure": true, "web_url": "https://git.example.com/team/tool/-/jobs/303" }
+]

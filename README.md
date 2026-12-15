@@ -10,7 +10,7 @@ reviewed and ported by hand.
 ## Why
 
 Most "agent setups" are a folder of prompts tied to one tool. This one is a worked example of the
-opposite: seven role-typed agents, eight commands, five always-loaded guardrails, a handful of
+opposite: seven role-typed agents, nine commands, five always-loaded guardrails, a handful of
 guard hooks and a session registry, defined in one neutral source and compiled to each target,
 with the losses of each target stated instead of hidden. It shows that `magcc` can produce a real
 orchestrator, not only a toy.
@@ -29,18 +29,18 @@ harness exposes. The opencode output is compiled on `github-copilot` ids and the
 | Part | Content |
 |---|---|
 | Agents (7) | `architect`, `planner` (tier deep); `engineer`, `reviewer`, `test` (tier standard); `scout`, `editor` (tier fast) |
-| Commands (8) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea), `/ask-can-close` (can this session be closed without losing anything?), `/pipeline-run` (run a compiled pipeline step by step), `/sessions` (launch, follow and close plan sessions from an orchestrator session), `/handover` (hand the orchestrator role over to the next session) |
+| Commands (9) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea), `/ask-can-close` (can this session be closed without losing anything?), `/pipeline-run` (run a compiled pipeline step by step), `/sessions` (launch, follow and close plan sessions from an orchestrator session), `/handover` (hand the orchestrator role over to the next session), `/overview` (show the state of the orchestrator on one page: its context size, its sessions, worktrees, plans and sessions to close) |
 | Guardrails (5) | explicit delegation cap, explicit git target, Node hook bodies, zero drift, sub-agent budget |
 | Hooks (9) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard`; the session registry hooks `session-start`, `session-end`, `artifacts-detect` (see Session registry); `report-detect`, which records the reports a launched session sends to the orchestrator (see Running an orchestrator session) |
 | Pipeline (1) | `plan-pipeline` (`setup/pipeline/plan-pipeline.toml`): capture an idea, triage it, write a plan if it is ripe (see Pipelines) |
-| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry and drives orchestrated sessions (`launch`, `status`, `orchestrator`, `verdict`, `close`), with its pure core and harness adapter under `scripts/lib/` (see Session registry and Running an orchestrator session). No dependency. |
+| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry and drives orchestrated sessions (`launch`, `status`, `orchestrator`, `verdict`, `close`, `close-and-clean`), with its pure core and harness adapter under `scripts/lib/` (see Session registry and Running an orchestrator session); `scripts/forge-watch.mjs`: the forge watcher; `scripts/monitor.mjs`: the monitor that wakes the orchestrator; `scripts/overview.mjs`: the one-page state behind `/overview`; `scripts/task-cost.mjs`: what one session cost, with its price table `scripts/task-cost-prices.json` (these four are described in Economical orchestrator). No dependency. |
 | Docs | `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic; `docs/session-registry.md`: the format of the session registry |
 | Model policy | `setup/model-policy.toml`: the only file that names real models |
 
 ## Requirements
 
 Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.2.0); nothing else
-is installed. jbr-orchestrator 0.4.0 compiles with `@jbr589/magcc` 0.2.0.
+is installed. jbr-orchestrator 0.5.0 compiles with `@jbr589/magcc` 0.2.0.
 
 To actually use the compiled outputs you also need accounts for the providers they are wired to:
 opencode is compiled against the `github-copilot` provider (the ids of `[tiers.github-copilot]`
@@ -55,15 +55,16 @@ selects the opencode or pi provider: the compiler fixes those two per target, an
 git clone https://github.com/jbr589/jbr-orchestrator.git
 cd jbr-orchestrator
 npm ci
-npx magcc build
-npx magcc check
+npm exec --no -- magcc build
+npm exec --no -- magcc check
 ```
 
 `build` regenerates the outputs from `setup/`; `check` regenerates them in memory and fails if
 they differ from what is committed (zero drift). `npm run check` runs `magcc check` followed by
 the Node test runner.
 
-Then open the project in one of the three harnesses and start with a command, for example
+Review `.claude/` and `.pi/` before trusting the project in a harness: their hooks and extensions
+run code. Then open the project in one of the three harnesses and start with a command, for example
 `/plan-action add rate limiting to the export endpoint`, followed by `/plan-run` on the plan it
 wrote.
 
@@ -81,21 +82,27 @@ scripts/plan-graph.mjs plan graph validator
 scripts/epic-graph.mjs epic graph and summary table validator
 scripts/token-usage.mjs sub-agent context measure
 scripts/sessions.mjs   session registry reader and orchestrated sessions tool
-scripts/lib/           its pure core (sessions-core.mjs) and harness adapters (harness/)
+scripts/forge-watch.mjs forge watcher (serve, subscribe, wait, list, remove)
+scripts/monitor.mjs    background monitor that wakes the orchestrator
+scripts/overview.mjs   one-page state of the orchestrator (/overview)
+scripts/task-cost.mjs  cost of one session; scripts/task-cost-prices.json is its price table
+scripts/lib/           the cores of these tools (sessions, forge watcher, monitor, overview, task
+                       cost), the state folder (state-dir.mjs), forge adapters (forge/) and harness
+                       adapters (harness/, with the shared transcript reader)
 docs/plan-format.md    plan format
 docs/epic-format.md    epic format
 docs/session-registry.md
                        session registry format
 .claude/  .opencode/  .pi/  pipelines/  AGENTS.md  CLAUDE.md  .gitattributes
-                       generated outputs: never edit by hand, regenerate with `npx magcc build`
+                       generated outputs: never edit by hand, regenerate with `npm exec --no -- magcc build`
 ```
 
-Edit `setup/`, run `npx magcc build`, commit both. Editing a generated file by hand is caught by
-`npx magcc check`.
+Edit `setup/`, run `npm exec --no -- magcc build`, commit both. Editing a generated file by hand is
+caught by `npm exec --no -- magcc check`.
 
 ## What each target loses
 
-Taken from the `WARN` lines printed by `npx magcc build` on this setup, and from the
+Taken from the `WARN` lines printed by `npm exec --no -- magcc build` on this setup, and from the
 `targets` line of each hook descriptor. A "no" is a real loss on that target.
 
 | Feature | Claude Code | opencode | pi | Evidence |
@@ -106,13 +113,13 @@ Taken from the `WARN` lines printed by `npx magcc build` on this setup, and from
 | Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
 | Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
 | Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions` and `handover`; pi "carries tier/effort with no equivalent in a prompt template". |
-| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover` (a pi command is a plain prompt template). |
-| Tool allowlist on `/idea` (read and write only), `/ask-can-close` and `/sessions` (read and shell only), `/handover` (read, write and shell) | yes | no | no | WARN: opencode "cannot express capabilities" for `idea`, `ask-can-close`, `sessions` and `handover`; pi WARN for all four. |
+| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `overview`, `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover` (a pi command is a plain prompt template). |
+| Tool pre-approval on `/idea` (read and write) and `/overview` (shell) | yes | no | no | opencode and pi warn that they cannot express these capabilities, for both commands. `/ask-can-close`, `/sessions` and `/handover` use the harness's normal permission flow. |
 | Tier `deep` as a distinct model | yes | no | no | WARN: `deep` unavailable for `github-copilot` (opencode, three entities) and for `deepseek` (pi, `architect` and `planner`): both fall back to `standard`. |
 | Default value of the `mode` argument of `/plan-run`, `/epic-run` and `/pipeline-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice for each of the three commands. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
 | Read-only tool allowlist on `reviewer` and `scout` (read, search, shell) | yes | partial | yes | No write or edit tools; the shell is kept for observation, so read-only is not absolute. Claude Code emits `tools: Read, Grep, Glob, Bash` and pi `tools: read, grep, find, bash`. opencode emits `permission: write: deny, edit: deny` but WARN: opencode "cannot express capabilities" for `reviewer` and `scout`, so the rest of the allowlist is not enforced there. |
 
-What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the eight commands,
+What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the nine commands,
 and the five guardrails (loaded through `CLAUDE.md`, `AGENTS.md` and `.pi/APPEND_SYSTEM.md`).
 
 What the table means in practice:
@@ -124,6 +131,10 @@ What the table means in practice:
 - **Without the hooks, the discipline rests on the text.** On opencode and pi, the plan-gate,
   the budget warning and the git guard are absent; the commands and guardrails say the same
   things, but nothing enforces them.
+
+The workspace guard is a safety net against agent mistakes, not a security boundary. It checks
+common git command forms; it cannot reliably see commands generated by an interpreter, shell
+expansion or aliases defined elsewhere. Use forge-side branch protection for enforcement.
 
 ## Status per target
 
@@ -159,27 +170,20 @@ To use the pi output:
 
 ## The plan gate
 
-On Claude Code, the `plan-gate` hook blocks any Write or Edit tool call on `docs/plans/plan-*.md` (a
-shell redirection is not covered) unless `/plan-action` or `/plan-run` was invoked in the last 30
-minutes. The invocation is recorded as a marker file by `plan-prompt-detect` (when you type the
+On Claude Code, the `plan-gate` hook blocks Write, Edit, MultiEdit and NotebookEdit calls on
+`docs/plans/plan-*.md` unless `/plan-action` or `/plan-run` was invoked in the last 30 minutes.
+This is a workflow aid; shell writes are outside its scope. The invocation is recorded as a marker
+file by `plan-prompt-detect` (when you type the
 command) or `plan-skill-detect` (when an agent calls it). Both detectors also arm the marker for
 `/epic-run` (see Epics), so the plans written while an epic runs go through. The gate is
 fail-closed: a missing marker, an expired one or an internal error all block, and so does an empty
 or unreadable hook input.
 
 **Escape hatch**, if you explicitly want to bypass it (a small edit of an existing plan, a plan
-run longer than 30 minutes): create the marker file yourself, then retry the write. Its path is
-
-```text
-<tmpdir>/.plan-ack-<session key>
-```
-
-where `<tmpdir>` is the temporary folder as Node's `os.tmpdir()` reports it (on POSIX the first
-set of `TMPDIR`, `TMP`, `TEMP`, else `/tmp`; on Windows `TEMP` or `TMP`) and `<session key>` is the harness session id, with any
-character outside `A-Za-z0-9_-` replaced by `_` (the parent process id when there is no session
-id). You do not have to compute it: the message printed by the block contains the exact path and
-the command to create it. The file is only checked by its modification time, so `touch` on that
-path (or `Set-Content -Path "<path>" -Value ''` in PowerShell) is enough.
+run longer than 30 minutes): the block message gives the exact marker path. Remove any old marker,
+create an empty regular file at that path, then retry the write. The hooks use a per-user folder
+under Node's `os.tmpdir()` and a locally keyed name for each session (or parent process if no
+session id was provided). A symbolic link never unlocks the gate.
 
 ## Epics
 
@@ -236,7 +240,7 @@ journal and its closing guard are described in `docs/session-registry.md`.
 **Requirements.** Claude Code for `launch` and `close` (the only harness adapter; opencode and pi
 are not supported yet, an adapter may come later). `list`, `status` and `verdict` work whatever the
 harness. The repository of the launched session must carry the commands of jbr-orchestrator,
-`/ask-can-close` included: they are emitted by `npx magcc build`. The plan the session works on
+`/ask-can-close` included: they are emitted by `npm exec --no -- magcc build`. The plan the session works on
 must be a `.agent.md` file inside its worktree.
 
 1. **Start the orchestrator session and name it** (for Claude Code, `claude -n <name>`). Set its
@@ -267,8 +271,9 @@ must be a `.agent.md` file inside its worktree.
    neither tracks it as managed nor can it give a verdict or close it: you close it yourself.
 
 4. **Reports.** The tool appends a fixed suffix to the prompt: the session rereads the
-   orchestrator address each time it writes, sends its report as a message to that session with
-   the messaging tool of its harness, and does not close itself. On Claude Code, the
+   orchestrator address each time it writes, sends **one** report as a message to that session with
+   the messaging tool of its harness as soon as its change is open, then subscribes to the merge
+   with the forge watcher, and does not close itself. On Claude Code, the
    `report-detect` hook recognizes the message and appends a `report` event (session, destination,
    first line scrubbed) to the journal. Without inter-session messages (opencode, pi), the
    orchestrator reads the session's artifacts and the status of its plan instead.
@@ -294,8 +299,11 @@ must be a `.agent.md` file inside its worktree.
 
    The guard collects its facts at that moment and fails closed: unfinished plan, open merge
    request, dirty worktree, unpushed commits, missing or stale verdict, or any unreadable fact is a
-   refusal that names its reason. Closing stops the session and keeps its conversation; nothing is
-   deleted.
+   refusal that names its reason. Closing stops the session and keeps its conversation; `close`
+   deletes nothing, neither a session nor a worktree nor a branch. For a session whose work is
+   merged, `close-and-clean` stops it and then removes its own worktree and local branch, behind
+   a guard of its own (see "Economical orchestrator"): it is the only gesture of the tool that
+   deletes, and it never touches a remote branch.
 
 8. **Hand over.** `/handover <next name>` collects verified facts (sessions, journal, merge
    requests, plan statuses) and writes `.magcc/handover-<date>.md`, with a suffix `-2`, `-3` if
@@ -308,25 +316,107 @@ must be a `.agent.md` file inside its worktree.
 
 | Piece | Claude Code | opencode | pi |
 |---|---|---|---|
-| `launch`, `close` | yes | no (adapter to come) | no (adapter to come) |
+| `launch`, `close`, `close-and-clean` | yes | no (adapter to come) | no (adapter to come) |
 | `orchestrator --set` | yes | no | no |
 | `list`, `verdict`, `orchestrator` (read) | yes | yes (no registry entries) | yes (entries without artifacts) |
 | `report-detect` (report events) | yes | no | no |
-| `/sessions`, `/handover`, `/ask-can-close` | yes | commands only, launch and close need Claude Code | commands only, launch and close need Claude Code |
+| `forge-watch` | yes | yes (it talks to the forge, not to the harness) | yes (same) |
+| `monitor` | yes | verdicts, no session lines (`--harness none`); `CONTEXT` only if a Claude Code transcript of the orchestrator is readable | same as opencode |
+| `overview`, `task-cost` (they read Claude Code transcripts) | yes | no | no |
+| `/sessions`, `/overview`, `/handover`, `/ask-can-close` | yes | commands only, launch and close need Claude Code | commands only, launch and close need Claude Code |
 
-The forge adapters (`gh`, `glab`, and `none` for a local remote) are tested with fake binaries,
+The forge adapters of `close` and `close-and-clean` (`gh`, `glab`, and `none` for a local remote) and
+those of the forge watcher (`gh` and `glab`; `none` is refused there) are tested with fake binaries,
 not against a live forge.
+
+## Economical orchestrator
+
+An orchestrator session that watches its sessions by looking at them again and again spends its
+context on nothing. This one is **woken only for a decision or a gesture**: everything that can be
+waited for is waited for by a small program that reads, and the orchestrator hears about it once.
+
+- **One report per plan.** The fixed suffix of `launch` asks a session for **one** report of 8 lines
+  at most (`Verdict`, `MR`, `SHA`, `Open points`, `Detail`) **as soon as its change is open**, while
+  the pipeline is still running, and for no progress message after it: another message only for a
+  red pipeline, a blocker or a question about the scope. A session that has nothing to decide says
+  nothing.
+- **The forge watcher** (`scripts/forge-watch.mjs`) is a daemon that you run in the foreground, or
+  under your own service manager, and that **only reads** the forge: one request per change per
+  round, whatever the number of subscribers. A session subscribes itself to the merge of its change
+  and waits for the verdict in the background; the verdicts are `merged`, `failed`, `closed`,
+  `not-found` and `expired`. It works with `gh` and with `glab`; the host of GitLab is never built in,
+  it comes from the remote of the repository or from `--host`. Its state lives in
+  `$XDG_STATE_HOME/jbr-orchestrator/` (or `MAGCC_STATE_DIR`), apart from the registry. It never
+  merges, and it never arms a merge. The contract, with an example of a user service in text, is in
+  `docs/session-registry.md`.
+- **The monitor** (`scripts/monitor.mjs`) is started by the orchestrator as a background command. It
+  prints its first batch (a verdict addressed to the orchestrator, a session that appeared or left,
+  a context above the threshold) and exits; that output is what wakes the orchestrator, which deals
+  with it and **starts the monitor again at once**.
+- **`/overview`** prints the state on one page: the address, the size of the context with the mark
+  `handover due` above the threshold (`200000` tokens by default), the sessions, the worktrees, the
+  plans on the base branch and the sessions to close. Past the threshold the orchestrator runs
+  `/handover`: the point is a measure, not an impression.
+- **`close-and-clean`** closes a session whose work is merged and removes its worktree and local
+  branch. It stops first and removes only after the session has left the list of the harness; it
+  never forces anything, never deletes a remote branch, never touches the orchestrator itself, and
+  refuses on any fact it cannot read. On a local remote (`--forge none`) the change is not judged and
+  the tip of the branch must be in `origin/<base>`: a squash merge is **not** recognized there, and
+  the guard refuses. The cost of the task (`scripts/task-cost.mjs`, the price of the tokens at the
+  public API rate, with a lower bound when a model has no price) is read before the session is closed.
+
+**Merging.** The go to launch a session is the go to merge its change, within the scope that was
+validated, **provided** the orchestrator has read the change again and checked it. It reads the
+change on the forge, never the word of the session: the head commit, the status of the pipeline of
+that commit, then the diff of that commit. Then:
+
+- the pipeline of the head commit is `success`: merge directly, naming that commit, so that the
+  forge refuses if the head has moved since the reading;
+- the pipeline is `running` and is the one of the head commit: **arm** the merge (it merges when the
+  pipeline succeeds), naming the commit again, and **read the state again at once**;
+- the pipeline is `created` or `pending`: do not arm; read again when it runs. Arming on a pipeline
+  that has not started can merge immediately;
+- there is no pipeline, or it failed, or it is not the one of the head commit, or its state cannot
+  be read: that is a decision of the orchestrator, **never** an arming, and no merge on that reading.
+
+```sh
+# merge directly, pipeline green on <head sha>
+glab api --hostname <host> -X PUT "projects/<url-encoded path>/merge_requests/<n>/merge" -f sha=<head sha>
+# arm, pipeline running on <head sha>
+glab api --hostname <host> -X PUT "projects/<url-encoded path>/merge_requests/<n>/merge" -F merge_when_pipeline_succeeds=true -f sha=<head sha>
+# read it again at once: state, merge_when_pipeline_succeeds and sha
+glab api --hostname <host> "projects/<url-encoded path>/merge_requests/<n>"
+```
+
+The read is the proof: `opened` with `merge_when_pipeline_succeeds` true at the expected commit
+confirms the arming (one new attempt if it is `false`, after reading the head and the pipeline
+again), and a "merged" printed by a command is not a reading of `state`. A forge does not always
+require a green pipeline to merge: this precondition is the only guard of the arming, and it is never
+skipped. On GitHub the same rules apply, with the auto-merge of pull requests (`gh pr merge --auto
+--match-head-commit <head sha>`), where the forge supports it and subject to the protection of the
+branch; none of this is done by the tools of this repository, which only read.
+
+Some things are never merged on the orchestrator's own word and wait for the human: a change that
+**breaks** a consumer, a hook or a guardrail that is active, a change **outside the scope** of the
+task that was launched, a **publication**, a **spending**, **secrets**.
+
+**Decisions.** A session that meets a question with a recommended option takes that option, records
+it (in the journal of its plan and in the note of defaults of the project) and goes on: it does not
+wait for hours for an answer nobody needed to give. The **exceptions** are the same list as above:
+publication, spending, secrets, a breaking change, a hook or a guardrail that is active, anything
+outside the scope. A question to the human is asked **in plain text, with the recommended answer
+first**, as `/plan-run` and `/epic-run` do.
 
 ## Pipelines
 
 A pipeline is a graph of steps (commands or agents, branches on a small persisted state, bounded
-loops) written in `setup/pipeline/<id>.toml` and compiled by `npx magcc build` into
+loops) written in `setup/pipeline/<id>.toml` and compiled by `npm exec --no -- magcc build` into
 `pipelines/<id>.json` and `pipelines/<id>.sh`. This setup ships one, `plan-pipeline`: capture an
 idea with `/idea`, triage it, and if it is ripe write a plan with `/plan-action` through the
 `planner` agent.
 
 ```sh
-npx magcc pipeline-run --json plan-pipeline    # validate the graph and print it
+npm exec --no -- magcc pipeline-run --json plan-pipeline    # validate the graph and print it
 ```
 
 `/pipeline-run plan-pipeline` runs it inside the harness, one step at a time; the run state is

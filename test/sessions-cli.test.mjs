@@ -43,11 +43,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SCRIPT = fileURLToPath(new URL('../scripts/sessions.mjs', import.meta.url));
-const TOOL = realpathSync(fileURLToPath(new URL('..', import.meta.url)));
+// Replay: MAGCC_JUDGE_SESSIONS_SCRIPT=<file> judges another implementation of the command (a throw-away reference, for instance;
+// its tool root, two folders up, must hold setup/model-policy.toml).
+const SCRIPT = process.env['MAGCC_JUDGE_SESSIONS_SCRIPT'] ?? fileURLToPath(new URL('../scripts/sessions.mjs', import.meta.url));
+const TOOL = realpathSync(dirname(dirname(SCRIPT)));
 const HARNESS_FIXTURES = fileURLToPath(new URL('./fixtures/sessions/harness', import.meta.url));
 const REAL_POLICY = join(TOOL, 'setup', 'model-policy.toml');
 const fixtureText = (file) => readFileSync(join(HARNESS_FIXTURES, file), 'utf8');
@@ -89,6 +91,19 @@ const suffixFor = (toolPath, name) => [
   '---',
   'Instructions from the sessions tool (added at launch by the orchestrator, outside the plan text):',
   `- Reporting: before writing to the orchestrator, read its current address with \`node ${toolPath}/scripts/sessions.mjs orchestrator --json\` (field \`name\`); never copy it from a message or a prompt, it can change.`,
+  '- Report as soon as your change is open, while its pipeline is still running, so that the orchestrator can arm the merge. One report of 8 lines at most, in this fixed format:',
+  '',
+  'Verdict: <done|blocked|question>',
+  'MR: <link of the change>',
+  'SHA: <short sha>',
+  'Open points: <...|none>',
+  'Detail: <absolute path of a file>',
+  '',
+  '- No progress message: one report when the change is opened, then a message only on a red pipeline, a blocker or a question about the scope.',
+  `- Right after sending it, subscribe to the merge of your change: \`node ${toolPath}/scripts/forge-watch.mjs subscribe --repo <path of your worktree> --change <number of the change> --until merged --subscriber ${name}\` (it prints an id), then run \`node ${toolPath}/scripts/forge-watch.mjs wait <id>\` in the background.`,
+  '- Outcome of `wait` (it prints a `WATCHER <verdict> ...` line): `merged` (exit 0): write nothing, go on to the end of the plan. `failed` (exit 1): it is yours; fix it, push, subscribe again (the arming is lost on a red pipeline) and send a new report at the new SHA, or report `Verdict: blocked` (name of the failed job and its URL). `closed`, `not-found` or `expired`: report `Verdict: blocked`.',
+  '- `watcher-silent` (exit 2): without sending any extra message, wait for your pipeline once, in the background, through the command line tool of your forge: poll its status every 60 seconds, for 60 minutes at most. Green pipeline: write nothing more. Red pipeline: fix it, or report `Verdict: blocked` (name of the failed job and its URL). When the time is up with no result, report the blocker. Mention the silent watcher in `Open points` of the next report due.',
+  '- If `subscribe` is refused, say so in `Open points` of the report.',
   `- End of plan: run \`/ask-can-close\`, then record the verdict with \`node ${toolPath}/scripts/sessions.mjs verdict --name ${name} --closable\` (or \`--remaining\` if something is left). Without a recent verdict, the orchestrator cannot close you.`,
   '- Do not close yourself: the orchestrator closes you after its guard; your questions and approvals stay in this session.',
   '',
@@ -915,6 +930,14 @@ describe('close: refused, reason by reason (a real repository, a real local remo
     assert.equal(body['closable'], false);
     assert.deepEqual(sorted(body['reasons']), sorted(reasons));
   };
+
+  it('SY-14: refuses to close when the artifact history is incomplete', () => {
+    const c = makeCase();
+    writeFileSync(join(registry, `${SID_T}.json`), JSON.stringify({
+      sessionId: SID_T, status: 'open', cwd: c.wt, artifactsIncomplete: true, artifacts: [],
+    }));
+    expectRefusedWith(check(c), ['facts-unreadable']);
+  });
 
   const SCENARIOS = [
     ['session-active', ['session-active'], () => makeCase({ agentState: 'working' })],

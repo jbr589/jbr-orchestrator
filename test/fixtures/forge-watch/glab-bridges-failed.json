@@ -1,0 +1,3 @@
+[
+  { "id": 310, "name": "downstream-gate", "status": "failed", "allow_failure": false, "web_url": "https://git.example.com/team/tool/-/pipelines/4300" }
+]

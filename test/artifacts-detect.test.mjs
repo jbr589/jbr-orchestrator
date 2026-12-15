@@ -435,6 +435,25 @@ describe('artifacts-detect: never a gate, always fail-open', () => {
 });
 
 describe('recordArtifact', () => {
+  it('SY-14: normalises refs before deduplication and caps the list', () => {
+    openSession();
+    recordArtifact(SID, 'branch', ' feat/\u0007example ');
+    recordArtifact(SID, 'branch', 'feat/?example');
+    assertArtifacts([['branch', 'feat/?example']]);
+    for (let n = 0; n < 110; n++) recordArtifact(SID, 'branch', `feat/example-${n}`);
+    const { artifacts } = readEntry();
+    assert.equal(artifacts.length, 100);
+    assert.equal(artifacts.at(-1).ref, 'feat/example-109');
+    assert.equal(readEntry().artifactsIncomplete, true);
+  });
+
+  it('SY-14: skips overlong URL candidates and keeps a subsequent request URL', () => {
+    openSession();
+    const longUrl = `https://forge.invalid/${'a'.repeat(2048)}/-/merge_requests/1`;
+    evaluate(bash('glab mr create', { stdout: `${longUrl}\n${MR_URL}` }));
+    assertArtifacts([['mr', MR_URL]]);
+  });
+
   it('accepts exactly the five types idea, plan, mr, worktree and branch', () => {
     openSession();
     for (const type of ['idea', 'plan', 'mr', 'worktree', 'branch']) recordArtifact(SID, type, `${type}-ref`);

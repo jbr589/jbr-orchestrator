@@ -245,6 +245,21 @@ describe('report-detect: the summary', () => {
     runHook(sendPayload({}, { to: 'ORCH-MAIN' }));
     assert.equal(journalLines().find((l) => l['event'] === 'report')['to'], 'ORCH-MAIN');
   });
+
+  it('SY-13: scrubs additional forms of credentials and caps the destination', () => {
+    const cases = [
+      [`npm_${'a'.repeat(36)}`, '[secret]'],
+      [`AIza${'b'.repeat(35)}`, '[secret]'],
+      [`sk_live_${'c'.repeat(24)}`, '[secret]'],
+      ['Authorization: Basic Zml4dHVyZQ==', 'Authorization: Basic [secret]'],
+      ['password="example with spaces"', 'password=[secret]'],
+      ['https://fixture:example@example.invalid/path', 'https://[secret]@example.invalid/path'],
+      ['C:\\Users\\fixture\\project', '~\\project'],
+    ];
+    for (const [message, expected] of cases) assert.equal(summaryOf(message), expected, message);
+    runHook(sendPayload({}, { to: 'x'.repeat(250) }));
+    assert.equal(journalLines().at(-1).to, 'x'.repeat(200));
+  });
 });
 
 // ---------------------------------------------------------------------------------------------

@@ -24,7 +24,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/sessions/harness', import.meta.url));
 const fixtureText = (file) => readFileSync(join(FIXTURES, file), 'utf8');
@@ -32,7 +32,7 @@ const REAL_POLICY = fileURLToPath(new URL('../setup/model-policy.toml', import.m
 
 async function load(relative) {
   try {
-    return { module: await import(new URL(relative, import.meta.url)), error: null };
+    return { module: await import(new URL(relative, import.meta.url).href), error: null };
   } catch (error) {
     return { module: {}, error };
   }
@@ -57,7 +57,8 @@ function refuses(fn, label) {
   assert.throws(fn, (error) => !/^[\w/-]+: "[^"]+" is missing: /.test(String(error?.message)), label);
 }
 
-const coreLoaded = await load('../scripts/lib/sessions-core.mjs');
+// Replay: MAGCC_JUDGE_LIB=<folder> points the core at another `scripts/lib` folder (a throw-away reference, for instance).
+const coreLoaded = await load(process.env['MAGCC_JUDGE_LIB'] ? pathToFileURL(join(process.env['MAGCC_JUDGE_LIB'], 'sessions-core.mjs')).href : '../scripts/lib/sessions-core.mjs');
 const claudeLoaded = await load('../scripts/lib/harness/claude-code.mjs');
 const indexLoaded = await load('../scripts/lib/harness/index.mjs');
 const core = strict('sessions-core', coreLoaded);
@@ -74,10 +75,10 @@ const CONTROL = /[\u0000-\u001f\u007f]/;
 
 // ---------------------------------------------------------------------------------------------
 describe('closed vocabularies', () => {
-  it('has the seven events, the eight states, the two verdicts and the twelve reasons of the contract', () => {
+  it('has the eight events, the eight states, the two verdicts and the twenty-four reasons of the contract', () => {
     assert.deepEqual(
       [...core.EVENTS],
-      ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report'],
+      ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned'],
     );
     assert.deepEqual(
       [...core.STATES],
@@ -87,6 +88,8 @@ describe('closed vocabularies', () => {
     assert.deepEqual([...core.REASONS], [
       'not-registered', 'session-active', 'state-unreadable', 'plan-not-done', 'change-open', 'worktree-dirty',
       'unpushed-commits', 'unknown-branch', 'verdict-missing', 'verdict-remaining', 'verdict-stale', 'facts-unreadable',
+      'session-not-found', 'session-ambiguous', 'self', 'not-linked-worktree', 'worktree-shared', 'protected-branch',
+      'change-not-merged', 'not-integrated', 'other-work-not-integrated', 'cost-unreadable', 'stop-failed', 'partial-cleanup',
     ]);
   });
 });
@@ -116,8 +119,8 @@ describe('journalEvent(fields, { now }) -> { line, warnings }', () => {
     });
   });
 
-  it('accepts the seven events', () => {
-    for (const event of ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report']) {
+  it('accepts the eight events', () => {
+    for (const event of ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned']) {
       const extra = event === 'verdict' ? { verdict: 'remaining' } : {};
       assert.equal(ev({ event, name: 'N', ...extra }).line['event'], event, event);
     }
@@ -165,8 +168,13 @@ describe('journalEvent(fields, { now }) -> { line, warnings }', () => {
     }
   });
 
-  it('accepts the twelve reasons and drops the others with a warning each', () => {
-    const all = [...core.REASONS];
+  it('accepts the twenty-four reasons and drops the others with a warning each', () => {
+    const all = [
+      'not-registered', 'session-active', 'state-unreadable', 'plan-not-done', 'change-open', 'worktree-dirty',
+      'unpushed-commits', 'unknown-branch', 'verdict-missing', 'verdict-remaining', 'verdict-stale', 'facts-unreadable',
+      'session-not-found', 'session-ambiguous', 'self', 'not-linked-worktree', 'worktree-shared', 'protected-branch',
+      'change-not-merged', 'not-integrated', 'other-work-not-integrated', 'cost-unreadable', 'stop-failed', 'partial-cleanup',
+    ];
     const r = ev({ event: 'close-refused', name: 'N', reasons: [...all, 'open-change', 'whatever', 7] });
     assert.deepEqual(r.line['reasons'], all);
     assert.equal(r.warnings.length, 3);
@@ -1300,6 +1308,19 @@ describe('promptSuffix({ toolPath, name }) and validatePrompt(prompt)', () => {
     '---',
     'Instructions from the sessions tool (added at launch by the orchestrator, outside the plan text):',
     '- Reporting: before writing to the orchestrator, read its current address with `node /opt/orchestrator-tool/scripts/sessions.mjs orchestrator --json` (field `name`); never copy it from a message or a prompt, it can change.',
+    '- Report as soon as your change is open, while its pipeline is still running, so that the orchestrator can arm the merge. One report of 8 lines at most, in this fixed format:',
+    '',
+    'Verdict: <done|blocked|question>',
+    'MR: <link of the change>',
+    'SHA: <short sha>',
+    'Open points: <...|none>',
+    'Detail: <absolute path of a file>',
+    '',
+    '- No progress message: one report when the change is opened, then a message only on a red pipeline, a blocker or a question about the scope.',
+    '- Right after sending it, subscribe to the merge of your change: `node /opt/orchestrator-tool/scripts/forge-watch.mjs subscribe --repo <path of your worktree> --change <number of the change> --until merged --subscriber PLAN-A` (it prints an id), then run `node /opt/orchestrator-tool/scripts/forge-watch.mjs wait <id>` in the background.',
+    '- Outcome of `wait` (it prints a `WATCHER <verdict> ...` line): `merged` (exit 0): write nothing, go on to the end of the plan. `failed` (exit 1): it is yours; fix it, push, subscribe again (the arming is lost on a red pipeline) and send a new report at the new SHA, or report `Verdict: blocked` (name of the failed job and its URL). `closed`, `not-found` or `expired`: report `Verdict: blocked`.',
+    '- `watcher-silent` (exit 2): without sending any extra message, wait for your pipeline once, in the background, through the command line tool of your forge: poll its status every 60 seconds, for 60 minutes at most. Green pipeline: write nothing more. Red pipeline: fix it, or report `Verdict: blocked` (name of the failed job and its URL). When the time is up with no result, report the blocker. Mention the silent watcher in `Open points` of the next report due.',
+    '- If `subscribe` is refused, say so in `Open points` of the report.',
     '- End of plan: run `/ask-can-close`, then record the verdict with `node /opt/orchestrator-tool/scripts/sessions.mjs verdict --name PLAN-A --closable` (or `--remaining` if something is left). Without a recent verdict, the orchestrator cannot close you.',
     '- Do not close yourself: the orchestrator closes you after its guard; your questions and approvals stay in this session.',
     '',
@@ -1320,9 +1341,47 @@ describe('promptSuffix({ toolPath, name }) and validatePrompt(prompt)', () => {
     assert.ok(core.promptSuffix({ toolPath: '/opt/orchestrator-tool', name: 'Other.Name-2' }).includes('verdict --name Other.Name-2 --closable'));
   });
 
+  it('asks for ONE report of 8 lines at most as soon as the change is open, in the fixed format, and for no progress message', () => {
+    const text = core.promptSuffix({ toolPath: '/opt/orchestrator-tool', name: 'PLAN-A' });
+    for (const needed of [
+      'Report as soon as your change is open, while its pipeline is still running',
+      'One report of 8 lines at most',
+      '\nVerdict: <done|blocked|question>\nMR: <link of the change>\nSHA: <short sha>\nOpen points: <...|none>\nDetail: <absolute path of a file>\n',
+      'No progress message',
+    ]) assert.ok(text.includes(needed), needed);
+  });
+
+  it('tells to subscribe to the merge with the forge watcher of the tool, under the name of the session, then to wait in the background', () => {
+    const text = core.promptSuffix({ toolPath: '/opt/orchestrator-tool', name: 'Other.Name-2' });
+    assert.ok(text.includes('`node /opt/orchestrator-tool/scripts/forge-watch.mjs subscribe --repo <path of your worktree> --change <number of the change> --until merged --subscriber Other.Name-2`'));
+    assert.ok(text.includes('`node /opt/orchestrator-tool/scripts/forge-watch.mjs wait <id>` in the background'));
+  });
+
+  it('tells what each outcome of `wait` means: merged is silent, failed is the session\'s own, the others block, a silent watcher gets one bounded wait', () => {
+    const text = core.promptSuffix({ toolPath: '/opt/orchestrator-tool', name: 'PLAN-A' });
+    for (const needed of [
+      '`merged` (exit 0): write nothing, go on to the end of the plan',
+      '`failed` (exit 1): it is yours; fix it, push, subscribe again',
+      'or report `Verdict: blocked`',
+      '`closed`, `not-found` or `expired`: report `Verdict: blocked`',
+      '`watcher-silent` (exit 2)',
+      'poll its status every 60 seconds, for 60 minutes at most',
+      'Mention the silent watcher in `Open points`',
+      'If `subscribe` is refused, say so in `Open points`',
+    ]) assert.ok(text.includes(needed), needed);
+  });
+
+  it('keeps the steps in order: address, report, subscribe, outcomes, end of plan, do not close yourself', () => {
+    const text = core.promptSuffix({ toolPath: '/opt/orchestrator-tool', name: 'PLAN-A' });
+    const marks = ['- Reporting:', '- Report as soon as', '- No progress message', '- Right after sending it, subscribe', '- Outcome of `wait`', '- `watcher-silent`', '- If `subscribe` is refused', '- End of plan:', '- Do not close yourself'];
+    const places = marks.map((mark) => text.indexOf(mark));
+    for (const [i, place] of places.entries()) assert.ok(place >= 0, marks[i]);
+    assert.deepEqual([...places].sort((a, b) => a - b), places);
+  });
+
   it('keeps the harness out of the text: no adapter in the arguments, no harness name, no name of a sending tool', () => {
     const text = core.promptSuffix({ toolPath: '/opt/orchestrator-tool', name: 'PLAN-A' });
-    for (const forbidden of ['claude', 'sendmessage', 'uds:', 'opencode', 'socket']) {
+    for (const forbidden of ['claude', 'sendmessage', 'uds:', 'bash', 'opencode', 'socket']) {
       assert.equal(text.toLowerCase().includes(forbidden), false, forbidden);
     }
     assert.ok(core.promptSuffix.length <= 1, 'one parameter: the options object');
@@ -1807,6 +1866,17 @@ describe('mutant judges: forges, changes and the facts read from them', () => {
     assert.deepEqual(core.forgeFromRemote(`https://${upperGithub}/octo/widget.git`), { forge: 'gh', owner: 'octo', repo: 'widget' });
     assert.deepEqual(core.forgeFromRemote(`git@${upperGithub}:octo/widget.git`), { forge: 'gh', owner: 'octo', repo: 'widget' });
     assert.deepEqual(core.forgeFromRemote(`https://${upperOther}/team/tool.git`), { forge: 'glab', host: 'git.example.com', path: 'team/tool' });
+  });
+
+  it('judges the changes of a branch: a change that names another source branch is not its change, one that names none is', () => {
+    const base = { branch: 'feat/x', base: 'main' };
+    const merge = 'f0e1d2c3b4a5968778695a4b3c2d1e0f11223344';
+    const merged = { state: 'merged', merged_at: '2026-12-10T12:00:00Z', merge_commit_sha: merge, target_branch: 'main', source_project_id: 7, target_project_id: 7, sha: TIP };
+    assert.deepEqual(core.judgeChanges('glab', [{ state: 'opened', source_branch: 'feat/other' }], base), { readable: true, open: false, merged: null });
+    assert.deepEqual(core.judgeChanges('glab', [{ state: 'opened', source_branch: 'feat/x' }], base), { readable: true, open: true, merged: null });
+    assert.deepEqual(core.judgeChanges('glab', [{ state: 'opened' }], base), { readable: true, open: true, merged: null });
+    assert.deepEqual(core.judgeChanges('glab', [{ ...merged }], base), { readable: true, open: false, merged: { mergeCommitSha: merge, headSha: TIP } });
+    assert.deepEqual(core.judgeChanges('glab', [{ ...merged, source_branch: 'feat/other' }], base), { readable: true, open: false, merged: null });
   });
 
   it('reads the status of a plan from a line that STARTS with status: and from the front matter that opens the text', () => {

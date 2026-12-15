@@ -22,7 +22,9 @@ export function evaluate(payload) {
         startedAt: new Date().toISOString(),
         status: 'open',
       };
-      return prev && prev.artifacts ? { ...fresh, artifacts: prev.artifacts } : fresh;
+      if (prev?.artifacts) fresh.artifacts = prev.artifacts;
+      if (prev?.artifactsIncomplete === true) fresh.artifactsIncomplete = true;
+      return fresh;
     });
   } catch {
     // Not blocking, whatever happens.

@@ -1,0 +1,8 @@
+{
+  "total_count": 3,
+  "check_runs": [
+    { "id": 11, "name": "build", "status": "completed", "conclusion": "success", "html_url": "https://github.com/org/repo/runs/11", "details_url": "https://github.com/org/repo/runs/11" },
+    { "id": 12, "name": "tests", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/org/repo/runs/12", "details_url": "https://github.com/org/repo/runs/12" },
+    { "id": 13, "name": "docs", "status": "completed", "conclusion": "skipped", "html_url": "https://github.com/org/repo/runs/13", "details_url": "https://github.com/org/repo/runs/13" }
+  ]
+}

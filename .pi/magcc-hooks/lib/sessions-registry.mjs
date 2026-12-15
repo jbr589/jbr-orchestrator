@@ -3,7 +3,8 @@
 // The key is the session id with every character outside [A-Za-z0-9_-] replaced by "_", so a
 // hostile id such as "../../x" can never leave the folder.
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -32,10 +33,15 @@ function readEntryTolerant(path) {
 
 /** Atomic write: a uniquely named neighbour file, then a rename (same folder, same filesystem). */
 function atomicWrite(path, content) {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process['pid']}.${Math.random().toString(16).slice(2)}.tmp`;
-  writeFileSync(tmp, content, 'utf8');
-  renameSync(tmp, path);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.${randomBytes(16).toString('hex')}.tmp`;
+  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  try {
+    renameSync(tmp, path);
+  } catch (error) {
+    unlinkSync(tmp);
+    throw error;
+  }
 }
 
 /**

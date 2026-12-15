@@ -7,7 +7,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,7 @@ import { evaluate as gate } from '../setup/hooks/impl/plan-gate.mjs';
 import { evaluate as promptDetect } from '../setup/hooks/impl/plan-prompt-detect.mjs';
 import { evaluate as skillDetect } from '../setup/hooks/impl/plan-skill-detect.mjs';
 import { evaluate as guard } from '../setup/hooks/impl/workspace-guard.mjs';
+import { markerPath } from '../setup/hooks/impl/lib/plan-marker.mjs';
 
 const impl = (name) => fileURLToPath(new URL(`../setup/hooks/impl/${name}.mjs`, import.meta.url));
 
@@ -103,8 +104,7 @@ describe('agent-budget-guard', () => {
 
 // ---------------------------------------------------------------------------------------------
 describe('plan-gate', () => {
-  // The law, written as literals: the marker of a session lives in the marker folder under
-  // `.plan-ack-<session id>`, and it is fresh for strictly less than 30 minutes.
+  // The marker is fresh for strictly less than 30 minutes.
   const MINUTE = 60 * 1000;
   const T0 = 1_700_000_000; // marker mtime, in epoch seconds
   const MTIME_MS = T0 * 1000;
@@ -117,7 +117,7 @@ describe('plan-gate', () => {
     tool_name: 'Write', session_id: sessionId, tool_input: { file_path: file },
   });
   const PLAN = 'docs/plans/plan-demo.md';
-  const markerFile = (sessionId = 'sess1') => join(dir, `.plan-ack-${sessionId}`);
+  const markerFile = (sessionId = 'sess1') => markerPath({ session_id: sessionId }, dir);
   const arm = (sessionId = 'sess1', mtimeSeconds = T0) => {
     writeFileSync(markerFile(sessionId), '');
     utimesSync(markerFile(sessionId), mtimeSeconds, mtimeSeconds);
@@ -146,8 +146,7 @@ describe('plan-gate', () => {
   it('puts the exact marker path in the block message, as the escape hatch', () => {
     const v = gate(write(PLAN), { dir, now: MTIME_MS });
     assert.ok(v.message.includes(markerFile()), `message must contain ${markerFile()}`);
-    assert.match(v.message, new RegExp(`touch "${markerFile().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
-    assert.ok(v.message.includes(`Set-Content -Path "${markerFile()}"`), 'PowerShell form is quoted too');
+    assert.match(v.message, /create an empty regular\s+file/);
   });
 
   it('blocks Edit-style payloads and the camelCase path key as well', () => {
@@ -162,6 +161,46 @@ describe('plan-gate', () => {
   it('blocks absolute and Windows-style paths to a plan', () => {
     assert.equal(gate(write('/work/repo/docs/plans/plan-demo.md'), { dir, now: MTIME_MS }).block, true);
     assert.equal(gate(write('C:\\work\\repo\\docs\\plans\\plan-demo.md'), { dir, now: MTIME_MS }).block, true);
+  });
+
+  it('SY-12: matches canonical plan paths independently of separators and case', () => {
+    for (const file of ['docs//plans/plan-demo.md', 'docs/./plans/plan-demo.md', 'Docs/Plans/PLAN-demo.MD']) {
+      assert.equal(gate(write(file), { dir, now: MTIME_MS }).block, true, file);
+    }
+    assert.equal(gate(write('docs/plans/../other/plan-demo.md'), { dir, now: MTIME_MS }).block, false);
+    assert.equal(gate({ ...write('./plan-demo.md'), cwd: '/work/repo/docs/plans' }, { dir, now: MTIME_MS }).block, true);
+    assert.equal(gate({
+      tool_name: 'NotebookEdit', session_id: 'sess1', tool_input: { notebook_path: PLAN },
+    }, { dir, now: MTIME_MS }).block, true);
+  });
+
+  it('SY-15: the marker name does not expose the session id or collide after name sanitisation', () => {
+    const first = gate(write(PLAN, 'same/key'), { dir }).message;
+    const second = gate(write(PLAN, 'same_key'), { dir }).message;
+    const name = (message) => message.match(/\.plan-ack-[\w-]+/)?.[0];
+    assert.match(name(first), /^\.plan-ack-[a-f0-9]{64}$/);
+    assert.notEqual(name(first), name(second));
+  });
+
+  it('SY-15: only a regular marker file can open the gate', () => {
+    const path = markerFile();
+    mkdirSync(path);
+    assert.equal(gate(write(PLAN), { dir, now: statSync(path).mtimeMs }).block, true);
+  });
+
+  it('SY-15: refreshing a marker replaces the entry without modifying the old file', {
+    skip: process.platform === 'win32',
+  }, () => {
+    const path = markerFile();
+    writeFileSync(path, 'old marker');
+    const old = openSync(path, 'r');
+    try {
+      promptDetect({ prompt: '/plan-run', session_id: 'sess1' }, { dir });
+      assert.equal(readFileSync(old, 'utf8'), 'old marker');
+      assert.equal(readFileSync(path, 'utf8'), '');
+    } finally {
+      closeSync(old);
+    }
   });
 
   it('lets any other path through, marker or not', () => {
@@ -228,14 +267,14 @@ describe('plan-gate', () => {
   it('keeps the marker inside the marker folder whatever the session id says', () => {
     const v = gate(write(PLAN, '../../escape'), { dir, now: MTIME_MS });
     assert.equal(v.block, true);
-    assert.ok(v.message.includes(join(dir, '.plan-ack-')), 'the marker stays under dir');
+    assert.ok(v.message.includes(markerFile('../../escape')), 'the marker stays under dir');
     assert.ok(!v.message.includes('..'), 'no path traversal in the marker path');
   });
 
   it('blocks through the real entry point: exit 2 with the message on stderr', () => {
     const r = runHook('plan-gate', JSON.stringify(write(PLAN, 'entry1')), { TMPDIR: dir });
     assert.equal(r.code, 2);
-    assert.ok(r.err.includes(join(dir, '.plan-ack-entry1')));
+    assert.ok(r.err.includes(markerFile('entry1')));
   });
 
   it('lets an unrelated write through the real entry point: exit 0', () => {
@@ -258,7 +297,7 @@ describe('plan-prompt-detect and plan-skill-detect', () => {
   beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'plan-detect-')); });
   afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
-  const marker = (sessionId = 'sess1') => join(dir, `.plan-ack-${sessionId}`);
+  const marker = (sessionId = 'sess1') => markerPath({ session_id: sessionId }, dir);
   const prompt = (text, sessionId = 'sess1') => ({ session_id: sessionId, prompt: text });
   const skill = (name, sessionId = 'sess1') => ({ session_id: sessionId, tool_name: 'Skill', tool_input: { skill: name } });
 
@@ -441,6 +480,42 @@ describe('workspace-guard', () => {
     assert.deepEqual(guard(sh(command), opts), { block: false }, `should allow: ${command}`);
   };
 
+  it('SY-02: wrapper parsing preserves a normal read and a protected-branch decision', () => {
+    for (const wrap of [
+      (c) => `bash -lc '${c}'`,
+      (c) => `timeout 30 ${c}`,
+      (c) => `env LANG=C ${c}`,
+      (c) => `sudo -u developer ${c}`,
+    ]) {
+      allowed(wrap('git status'), onMain);
+      blocked(wrap('git commit -m example'), onMain);
+    }
+  });
+
+  it('SY-02: checks mutations with alternate git metadata without blocking reads', () => {
+    for (const prefix of ['git --git-dir /work/meta', 'git --work-tree=/work/tree',
+      'env GIT_DIR=/work/meta LANG=C git', 'env GIT_WORK_TREE=/work/tree git']) {
+      allowed(`${prefix} status`);
+      assert.match(blocked(`${prefix} commit -m example`).message, /redirected/);
+    }
+  });
+
+  it('SY-02: distinguishes push options, literal targets and targets that need expansion', () => {
+    assert.match(blocked('git push --mirror origin').message, /mirror/);
+    assert.match(blocked('git push origin "$branch"').message, /shell expansion/);
+    assert.match(blocked('git -c alias.example=status example').message, /alias/);
+    allowed('git -c alias.example=status status');
+    allowed("git push origin 'feat/$literal'");
+    allowed('git push -o feature origin feat/example');
+    allowed('git commit -m "$message"');
+  });
+
+  it('SY-02: a directory change in a subshell does not move the enclosing command', () => {
+    const loc = { currentBranch: (dir) => dir === resolve('/work/repo') ? 'main' : 'feat/example' };
+    blocked('(cd /work/feature); git commit -m example', loc);
+    blocked("bash -c 'cd /work/feature'; git commit -m example", loc);
+  });
+
   describe('force push', () => {
     it('blocks the usual spellings', () => {
       for (const c of [
@@ -521,9 +596,9 @@ describe('workspace-guard', () => {
       allowed('git push -u origin HEAD', onFeature);
     });
 
-    it('does not guess when the current branch is unknown', () => {
-      allowed('git push', {});
-      allowed('git push origin HEAD', { currentBranch: undefined });
+    it('SY-03: refuses an implicit target when the current branch is unknown', () => {
+      blocked('git push', {});
+      blocked('git push origin HEAD', { currentBranch: undefined });
       blocked('git push origin main', {});
     });
 
@@ -547,9 +622,9 @@ describe('workspace-guard', () => {
       blocked('git add . && git commit -m x', onMain);
     });
 
-    it('lets a commit through on a feature branch or when the branch is unknown', () => {
+    it('lets a commit through on a feature branch, but not when the branch is unknown', () => {
       allowed('git commit -m "x"');
-      allowed('git commit -m "x"', {});
+      blocked('git commit -m "x"', {});
     });
 
     it('asks currentBranch for the directory the command runs in', () => {
@@ -564,11 +639,19 @@ describe('workspace-guard', () => {
     it('follows a checkout or switch earlier in the same command line', () => {
       allowed('git checkout -b feat/y && git commit -m x', onMain);
       allowed('git switch -c feat/y && git commit -m x', onMain);
-      allowed('git checkout feat/y && git commit -m x', onMain);
-      blocked('git checkout main && git commit -m x', onFeature);
+      allowed('git checkout feat/y && git commit -m x', { ...onMain, hasBranch: (_, ref) => ref === 'feat/y' });
+      blocked('git checkout main && git commit -m x', { ...onFeature, hasBranch: (_, ref) => ref === 'main' });
       blocked('git switch master && git commit -m x', onFeature);
     });
+
+    it('SY-02: retains the current branch after checking out a file', () => {
+      blocked('git checkout README.md && git commit -m example', onMain);
+      allowed('git checkout README.md && git commit -m example', onFeature);
+    });
   });
+
+  it.todo('SY-02: commands generated by an interpreter, shell expansion or configured aliases');
+  it.todo('SY-02: shell control flow and git push settings supplied by external configuration');
 
   describe('which payloads are inspected', () => {
     const FORCE = 'git push --force origin feat/x';
@@ -617,9 +700,10 @@ describe('workspace-guard', () => {
       assert.equal(r.err, '');
     });
 
-    it('lets an unreadable payload through: it carries no command', () => {
-      assert.equal(runHook('workspace-guard', 'not json').code, 0);
-      assert.equal(runHook('workspace-guard', '').code, 0);
+    it('SY-03: refuses unreadable input', () => {
+      for (const raw of ['not json', '', 'null', '[]', '{}']) {
+        assert.equal(runHook('workspace-guard', raw).code, 2, JSON.stringify(raw));
+      }
     });
   });
 });

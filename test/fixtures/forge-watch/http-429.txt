@@ -1,0 +1,5 @@
+HTTP/2.0 429 Too Many Requests
+Content-Type: application/json
+Retry-After: 30
+
+{"message":"Retry later"}

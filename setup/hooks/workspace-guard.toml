@@ -1,5 +1,5 @@
 id          = "workspace-guard"
-description = "Small git guard: blocks a force push (-f, --force, --force-with-lease, \"+\" refspec) and a git commit or git push aimed directly at main or master. Nothing else: add your own conventions in impl/workspace-guard.mjs."
+description = "Best-effort guard against agent mistakes, not a security boundary. Checks common forms of force or mirror pushes and commits or pushes aimed at main or master."
 event       = "pre-tool"
 match       = ["shell"]
 impl        = "impl/workspace-guard.mjs"

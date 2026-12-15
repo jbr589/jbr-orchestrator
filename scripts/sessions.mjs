@@ -1,5 +1,6 @@
 // sessions.mjs: the command line of the session tooling. It launches sessions in the background, keeps
-// a journal of them, reports their state and closes them behind a guard that fails closed.
+// a journal of them, reports their state and closes them behind guards that fail closed. One command, `close-and-clean`,
+// also removes the worktree and the local branch of a session that it closes.
 //
 //   node scripts/sessions.mjs launch --name N --plan P --worktree W --tier fast|standard|deep --prompt-file F
 //                                    [--add-dir D]... [--permission-mode M] [--harness H] [--confirm] [--json]
@@ -8,13 +9,16 @@
 //   node scripts/sessions.mjs verdict --name N --closable | --remaining
 //   node scripts/sessions.mjs status [--json]
 //   node scripts/sessions.mjs close <name> [--session-id S] [--check] [--json] [--base B] [--forge gh|glab|none]
+//   node scripts/sessions.mjs close-and-clean <name> [--session-id S] [--confirm] [--json] [--base B] [--forge gh|glab|none]
 //
 // Every command takes --dir <folder>: the folder of the registry is --dir, else MAGCC_SESSIONS_DIR, else
 // ~/.magcc/sessions. Exit codes: 0 done, 1 refused or failed, 2 usage error.
 //
-// What each command writes. The only file the tool ever writes is `journal.jsonl` in that folder (append
-// only, one JSON line per event). The `<sessionId>.json` entries belong to the hooks: they are read here,
-// never written.
+// What each command writes. In the registry, the only file the tool ever writes is `journal.jsonl` in that
+// folder (append only, one JSON line per event). The `<sessionId>.json` entries belong to the hooks: they are
+// read here, never written. The one command that changes anything else is `close-and-clean --confirm`: it
+// removes the linked worktree of the session and its local branch (see below); every other command deletes
+// nothing, and no command ever deletes a branch of the remote.
 //   launch    without --confirm it prints the command and writes nothing; with --confirm it starts the
 //             session in the background and appends a `launched` line
 //   orchestrator --set   appends an `orchestrator` line (the address that sessions report to); without
@@ -24,7 +28,18 @@
 //             whose state changed since the last line that recorded it
 //   close     asks the guard; with --check it only answers and writes nothing; otherwise a refusal
 //             appends a `close-refused` line, and an accepted close stops the session (the conversation
-//             is kept, nothing is deleted) and appends a `closed` line
+//             is kept, the worktree and the branches stay) and appends a `closed` line
+//   close-and-clean   a guard of its own (it asks for no verdict and no `done` plan, and lets an idle session
+//             through). It runs `git fetch origin` first, with or without --confirm: the one thing it writes
+//             without --confirm, remote refs. Without --confirm it then says what it would do and writes nothing
+//             more. With --confirm, once the guard is green, in this order and never in parallel: it stops the
+//             session when it occupies the worktree (working, blocked, idle, done or failed) and reads the list of the harness again for at most 15 seconds (still
+//             alive, or the list unreadable: `stop-failed`, nothing is cleaned); appends a `closed` line;
+//             removes the worktree (`git worktree remove`, never --force); deletes the local branch
+//             (`git branch -d`, never -D); appends a `cleaned` line. The branch of the remote is never touched. A
+//             gesture that fails ends the cleaning (`partial-cleanup`, exit 1). With --forge none (the default
+//             for a local remote) no forge is asked: `change-open` and `change-not-merged` are not judged, and
+//             the tip of the branch must be in origin/<base> (a squash merge is not recognised)
 //   list      reads the entries and the journal; it writes nothing and starts no process but the
 //             read-only listing of the harness (none at all with --harness none)
 //
@@ -41,8 +56,11 @@
 // Problems go to stderr as "warning: ..." lines and never change the exit code of `list`.
 //
 // Test overrides: MAGCC_SESSIONS_HARNESS_BIN replaces the binary of the harness and MAGCC_SESSIONS_SETTINGS
-// the settings files that give the reference permission mode. With one of them set, `launch --confirm` and
-// `close` (without --check) refuse to act unless MAGCC_SESSIONS_TEST=1 is also set; the other commands read.
+// the settings files that give the reference permission mode. With one of them set, `launch --confirm`,
+// `close` (without --check) and `close-and-clean --confirm` refuse to act unless MAGCC_SESSIONS_TEST=1 is also set;
+// the other commands read. With MAGCC_SESSIONS_TEST=1, three more overrides are honoured by `close-and-clean`:
+// MAGCC_SESSIONS_TEST_STOP_WAIT_MS (the wait for a stopped session, in milliseconds), MAGCC_SESSIONS_TEST_PROC_DIR
+// (a folder that stands for /proc) and MAGCC_SESSIONS_TEST_SELF_PID (the process that starts the chain of parents).
 
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
@@ -51,13 +69,15 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { readSession } from './lib/harness/claude-code-transcript.mjs';
 import { adapterFor } from './lib/harness/index.mjs';
 import {
-  PROMPT_MAX, addDirGuard, closeBranches, closeCandidates, closeGuard, collectCommands, discoveryCommands, factsFromCollect,
-  forgeFromRemote, journalEvent, journalPath, lastActiveStateTs, lastVerdict, latestTimestamp, orchestratorAddress,
-  parseJournal, parseWorktreesPorcelain, permissionGuard, promptSuffix, readPolicy, reasonAdvice, serializeLine, snapshot,
-  stateChanges, validatePrompt,
+  PROMPT_MAX, STOP_WAIT_MS, addDirGuard, cleanGuard, closeBranches, closeCandidates, closeGuard, collectCommands, discoveryCommands,
+  factsFromCollect, forgeFromRemote, hasProcessAncestor, isIntegrated, journalEvent, journalPath, judgeChanges, lastActiveStateTs, lastVerdict,
+  latestTimestamp, orchestratorAddress, parentPid, parseJournal, parseWorktreesPorcelain, permissionGuard, promptSuffix, readPolicy,
+  reasonAdvice, serializeLine, snapshot, stateChanges, validBranchName, validatePrompt,
 } from './lib/sessions-core.mjs';
+import { parsePrices, taskCost } from './lib/task-cost-core.mjs';
 
 const STALE_MS = 24 * 60 * 60 * 1000;
 const STATUSES = ['open', 'ended'];
@@ -77,6 +97,7 @@ const USAGE = `usage: node scripts/sessions.mjs <command> [options]
   verdict --name N --closable | --remaining
   status [--json]
   close <name> [--session-id S] [--check] [--json] [--base B] [--forge gh|glab|none]
+  close-and-clean <name> [--session-id S] [--confirm] [--json] [--base B] [--forge gh|glab|none]
 
 Every command takes --dir <folder> (else MAGCC_SESSIONS_DIR, else ~/.magcc/sessions).
 `;
@@ -85,18 +106,28 @@ Every command takes --dir <folder> (else MAGCC_SESSIONS_DIR, else ~/.magcc/sessi
 // Environment: read here and nowhere else.
 
 function readEnvironment() {
-  const { env } = process;
+  const { env, pid: ownPid } = process;
   const {
     MAGCC_SESSIONS_DIR: dir,
     MAGCC_SESSIONS_HARNESS_BIN: harnessBin,
     MAGCC_SESSIONS_SETTINGS: settings,
     MAGCC_SESSIONS_TEST: testFlag,
+    MAGCC_SESSIONS_TEST_STOP_WAIT_MS: stopWait,
+    MAGCC_SESSIONS_TEST_PROC_DIR: procDir,
+    MAGCC_SESSIONS_TEST_SELF_PID: selfPid,
   } = env;
+  const testMode = testFlag === '1';
+  // The three overrides of `close-and-clean` count in test mode only.
+  const waitMs = Number(stopWait);
+  const fakeSelf = Number(selfPid);
   return {
     dir: dir || join(homedir(), '.magcc', 'sessions'),
     harnessBin: harnessBin || null,
     settings: settings || null,
-    testMode: testFlag === '1',
+    testMode,
+    stopWaitMs: testMode && stopWait !== undefined && Number.isInteger(waitMs) && waitMs >= 0 ? waitMs : STOP_WAIT_MS,
+    procDir: testMode && procDir ? procDir : '/proc',
+    selfPid: testMode && selfPid !== undefined && Number.isInteger(fakeSelf) && fakeSelf > 0 ? fakeSelf : ownPid,
   };
 }
 
@@ -105,17 +136,23 @@ function readEnvironment() {
 // the pipe early (`| head`) is told once and never gets a stack trace.
 
 let stdoutClosed = false;
+const DISPLAY_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+/** Escape interpolated values, leaving line breaks from the template itself intact. */
+function display(parts, ...values) {
+  return String.raw({ raw: parts }, ...values.map((value) => String(value).replace(DISPLAY_CONTROL, '?')));
+}
 
 function out(text) {
   if (!stdoutClosed) process.stdout.write(text);
 }
 
 function err(text) {
-  process.stderr.write(text);
+  process.stderr.write(text.replace(DISPLAY_CONTROL, (char) => char === '\n' ? char : '?'));
 }
 
 function warn(message) {
-  err(`warning: ${message}\n`);
+  err(display`warning: ${message}\n`);
 }
 
 function onStdoutError(error) {
@@ -329,7 +366,7 @@ export function listSessions({
 function formatLine(session) {
   const count = session.artifacts.length;
   const suffix = count > 0 ? ` [${count} artifacts]` : '';
-  return `${session.display} ${session.sessionId} ${session.cwd ?? '-'}${suffix}`;
+  return display`${session.display} ${session.sessionId} ${session.cwd ?? '-'}${suffix}`;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -343,7 +380,7 @@ function readJournal(ctx) {
     // No journal yet: nothing was recorded.
   }
   const { entries, warnings } = parseJournal(text);
-  for (const line of warnings) err(`${line}\n`);
+  for (const line of warnings) err(display`${line}\n`);
   return entries;
 }
 
@@ -370,10 +407,10 @@ function readHookEntries(ctx) {
 /** Appends ONE line to the journal, the only file the tool writes. Returns the line, or `null` when it was dropped. */
 function appendEvent(ctx, fields) {
   const { line, warnings } = journalEvent(fields, { now: new Date() });
-  for (const text of warnings) err(`${text}\n`);
+  for (const text of warnings) err(display`${text}\n`);
   if (!line) return null;
-  mkdirSync(ctx.dir, { recursive: true });
-  appendFileSync(journalPath(ctx.dir), serializeLine(line), 'utf8');
+  mkdirSync(ctx.dir, { recursive: true, mode: 0o700 });
+  appendFileSync(journalPath(ctx.dir), serializeLine(line), { encoding: 'utf8', mode: 0o600 });
   return line;
 }
 
@@ -400,7 +437,7 @@ function readLive(ctx, adapter, { quiet = false } = {}) {
     return unreadable;
   }
   const { sessions, warnings } = adapter.parseSessions(r.out);
-  if (!quiet) for (const line of warnings) err(`${line}\n`);
+  if (!quiet) for (const line of warnings) err(display`${line}\n`);
   return { readable: true, sessions };
 }
 
@@ -408,11 +445,12 @@ function readLive(ctx, adapter, { quiet = false } = {}) {
 function photograph(ctx, adapter, { record }) {
   const entries = readJournal(ctx);
   const live = readLive(ctx, adapter);
-  const snap = snapshot(entries, readHookEntries(ctx), live.sessions, { now: new Date() });
+  const hookEntries = readHookEntries(ctx);
+  const snap = snapshot(entries, hookEntries, live.sessions, { now: new Date() });
   if (live.readable && record) {
     for (const change of stateChanges(entries, snap)) appendEvent(ctx, { event: 'state', ...change });
   }
-  return { snap, entries, live };
+  return { snap, entries, live, hookEntries };
 }
 
 function adapterOf(values) {
@@ -525,7 +563,7 @@ function resolveModel(adapter, tier) {
     // Reported by readPolicy.
   }
   const policy = readPolicy(text, { provider: adapter.provider, tier });
-  for (const line of policy.warnings) err(`${line}\n`);
+  for (const line of policy.warnings) err(display`${line}\n`);
   if (!policy.ok) throw new Refusal('model-unresolved', policy.reason);
   return { model: policy.model, effort: policy.effort };
 }
@@ -582,7 +620,7 @@ function cmdLaunch(ctx, values) {
 
   if (confirm && ctx.overrideActive && !ctx.testMode) {
     err('Refused: a test override is set (MAGCC_SESSIONS_HARNESS_BIN or MAGCC_SESSIONS_SETTINGS) and MAGCC_SESSIONS_TEST=1 is not: nothing was launched or written.\n');
-    err(`The command that was prepared, to run by hand:\n${command}\n`);
+    err(display`The command that was prepared, to run by hand:\n${command}\n`);
     return 1;
   }
 
@@ -600,14 +638,14 @@ function cmdLaunch(ctx, values) {
 
   if (!confirm) {
     if (json) printJson({ confirmed: false, ...summary, command });
-    else out(`${command}\n`);
+    else out(display`${command}\n`);
     return 0;
   }
 
   const run = execute(ctx, argv, { cwd: worktree, timeoutMs: 120_000, harness: true });
   if (run.code !== 0) {
-    err(`Launch failed (exit ${run.code}): ${(run.err || run.out).trim().split('\n')[0]}\n`);
-    err(`The command stays available to run by hand:\n${command}\n`);
+    err(display`Launch failed (exit ${run.code}): ${(run.err || run.out).trim().split('\n')[0]}\n`);
+    err(display`The command stays available to run by hand:\n${command}\n`);
     return 1;
   }
   const ref = adapter.parseLaunchOutput(`${run.out}\n${run.err}`);
@@ -632,7 +670,7 @@ function cmdLaunch(ctx, values) {
   if (!line) return 1;
   const shown = found?.['ref'] ?? ref;
   if (json) printJson({ confirmed: true, ...summary, ref: shown ?? null, sessionId: found?.['sessionId'] ?? null });
-  else out(`Launched ${name} (${shown ?? 'short id unknown'}). Follow it with "status"; close it with "close ${name}".\n`);
+  else out(display`Launched ${name} (${shown ?? 'short id unknown'}). Follow it with "status"; close it with "close ${name}".\n`);
   return 0;
 }
 
@@ -656,7 +694,7 @@ function cmdOrchestrator(ctx, values) {
     if (!line) return 1;
     const address = orchestratorAddress([line]);
     if (json) printJson(address);
-    else out(`Orchestrator address set: ${session['name']} (${session['ref']}).\n`);
+    else out(display`Orchestrator address set: ${session['name']} (${session['ref']}).\n`);
     return 0;
   }
   const address = orchestratorAddress(readJournal(ctx));
@@ -665,7 +703,7 @@ function cmdOrchestrator(ctx, values) {
     return 1;
   }
   if (json) printJson(address);
-  else out(`${address['name']} (${address['ref'] ?? '?'})\n`);
+  else out(display`${address['name']} (${address['ref'] ?? '?'})\n`);
   return 0;
 }
 
@@ -681,7 +719,7 @@ function cmdVerdict(ctx, values) {
     event: 'verdict', name: target['name'], ref: target['ref'] ?? undefined, sessionId: target['sessionId'] ?? undefined, verdict: closable ? 'closable' : 'remaining',
   });
   if (!line) return 1;
-  out(`Verdict recorded: ${line['verdict']} (${target['name']}).\n`);
+  out(display`Verdict recorded: ${line['verdict']} (${target['name']}).\n`);
   return 0;
 }
 
@@ -693,12 +731,12 @@ function cmdStatus(ctx, values) {
     return 0;
   }
   const { orchestrator } = snap;
-  const lines = [orchestrator ? `Orchestrator: ${orchestrator['name']} (${orchestrator['ref'] ?? '?'})` : 'Orchestrator: address not set'];
+  const lines = [orchestrator ? display`Orchestrator: ${orchestrator['name']} (${orchestrator['ref'] ?? '?'})` : 'Orchestrator: address not set'];
   if (snap.sessions.length === 0) lines.push('(no session)');
   for (const session of snap.sessions) {
     const mark = session['unmanaged'] ? ' [unmanaged - never closable]' : '';
     const plan = session['plan'] ? ` - ${basename(session['plan'])}` : '';
-    lines.push(`${session['state'].padEnd(8)} ${String(session['ref'] ?? '-').padEnd(9)} ${session['name']}${mark}${plan}`);
+    lines.push(display`${session['state'].padEnd(8)} ${String(session['ref'] ?? '-').padEnd(9)} ${session['name']}${mark}${plan}`);
   }
   out(`${lines.join('\n')}\n`);
   return 0;
@@ -723,7 +761,7 @@ function refuseClose(ctx, { name, session, reasons, check, json }) {
   }
   if (json) printJson(check ? { closable: false, reasons } : { ok: false, reasons });
   else {
-    err(`Close refused for "${name}":\n`);
+    err(display`Close refused for "${name}":\n`);
     for (const reason of reasons) err(`  - ${reason}: ${reasonAdvice(reason)}\n`);
   }
   return 1;
@@ -740,7 +778,7 @@ function cmdClose(ctx, values, positionals) {
     return 1;
   }
 
-  const { snap, entries } = photograph(ctx, adapter, { record: !check });
+  const { snap, entries, hookEntries } = photograph(ctx, adapter, { record: !check });
   const registered = snap.sessions.filter((session) => session['name'] === name && !session['unmanaged']);
   const refuse = (reasons, session) => refuseClose(ctx, { name, session, reasons, check, json });
 
@@ -756,12 +794,15 @@ function cmdClose(ctx, values, positionals) {
   }
   if (session['state'] === 'closed') {
     if (check) throw new Refusal('already-closed', `"${name}" is already closed: nothing to check`);
-    out(`"${name}" is already closed.\n`);
+    out(display`"${name}" is already closed.\n`);
     return 0;
   }
 
   const { repo, worktree: launchPath, plan: planPath, artifacts } = session;
-  if (!repo || !launchPath || !session['launchedAt']) return refuse(['facts-unreadable'], session);
+  const hookEntry = hookEntries.find((entry) => entry['sessionId'] === session['sessionId']);
+  if (!repo || !launchPath || !session['launchedAt'] || hookEntry?.artifactsIncomplete === true) {
+    return refuse(['facts-unreadable'], session);
+  }
 
   const remote = git(ctx, ['-C', repo, 'config', '--get', 'remote.origin.url']);
   const deduced = remote.code === 0 ? forgeFromRemote(remote.out.trim()) : null;
@@ -778,7 +819,6 @@ function cmdClose(ctx, values, positionals) {
   const worktrees = repoWorktrees(ctx, repo);
   const refs = execute(ctx, discoveryCommands({ repo }).find((command) => command['key'] === 'refs')['argv']);
   if (worktrees === null || worktrees.length === 0 || refs.code !== 0) return refuse(['facts-unreadable'], session);
-  const hookEntry = readHookEntries(ctx).find((entry) => entry['sessionId'] === session['sessionId']);
   const launchWorktree = realOrRaw(launchPath);
   const candidates = closeCandidates({
     launchWorktree,
@@ -833,7 +873,7 @@ function cmdClose(ctx, values, positionals) {
   const note = isLocal ? 'Note: no forge was asked for merge requests (local remote).\n' : '';
   if (check) {
     if (json) printJson({ closable: true, reasons: [] });
-    else out(`"${name}" can be closed.\n${note}`);
+    else out(display`"${name}" can be closed.\n` + note);
     return 0;
   }
 
@@ -845,13 +885,325 @@ function cmdClose(ctx, values, positionals) {
   }
   const stopped = execute(ctx, stop, { timeoutMs: 60_000, harness: true });
   if (stopped.code !== 0) {
-    err(`Stop failed (exit ${stopped.code}): ${(stopped.err || stopped.out).trim().split('\n')[0]}\n`);
+    err(display`Stop failed (exit ${stopped.code}): ${(stopped.err || stopped.out).trim().split('\n')[0]}\n`);
     return 1;
   }
   appendEvent(ctx, { event: 'closed', name: session['name'], ref: session['ref'], sessionId: session['sessionId'] ?? undefined, state: 'closed' });
   if (json) printJson({ ok: true, reasons: [] });
-  else out(`Closed "${name}" (the conversation is kept).\n${note}`);
+  else out(display`Closed "${name}" (the conversation is kept).\n` + note);
   return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// close-and-clean
+
+const OCCUPYING_STATES = ['working', 'blocked', 'idle', 'done', 'failed'];
+const ENDED_STATES = ['stopped', 'done', 'failed', 'closed'];
+const PROTECTED_BRANCHES = ['main', 'master'];
+const STOP_POLL_MS = 200;
+const HEAD_SHA = /^[0-9a-f]{40}$/;
+
+/** The text of `<proc folder>/<pid>/stat`, or `null`. */
+function readProcStat(ctx, pid) {
+  try {
+    return readFileSync(join(ctx.procDir, String(pid), 'stat'), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/** The changes of a branch on the forge: `{ readable, open, merged }` (nothing is asked of a local remote). */
+function readChanges(ctx, { repo, forge, base, branch }) {
+  const unreadable = { readable: false, open: false, merged: null };
+  let commands;
+  try {
+    commands = collectCommands({ repo, forge, base, worktrees: [], branches: [{ name: branch }] }).filter((command) => command['key'].startsWith('change:'));
+  } catch {
+    return unreadable;
+  }
+  if (commands.length !== 1) return unreadable;
+  const asked = execute(ctx, commands[0]['argv'], { timeoutMs: 60_000 });
+  let list = null;
+  if (asked.code === 0) {
+    try {
+      list = JSON.parse(asked.out);
+    } catch {
+      list = null;
+    }
+  }
+  return judgeChanges(forge['forge'], list, { branch, base });
+}
+
+/** Is a local branch integrated? `true`, `false`, `null` (cannot tell) or `'absent'` (the branch is gone, nothing to lose). */
+function branchIntegrated(ctx, { repo, forge, base, branch }) {
+  if (!validBranchName(branch)) return null;
+  const tip = git(ctx, ['-C', repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+  if (tip.code === 1) return 'absent';
+  const headSha = tip.out.trim();
+  if (tip.code !== 0 || !HEAD_SHA.test(headSha)) return null;
+  const ancestor = git(ctx, ['-C', repo, 'merge-base', '--is-ancestor', headSha, `refs/remotes/origin/${base}`]);
+  if (ancestor.code !== 0 && ancestor.code !== 1) return null;
+  if (ancestor.code === 0 || forge['forge'] === 'local') return ancestor.code === 0;
+  const change = readChanges(ctx, { repo, forge, base, branch });
+  return change.readable ? isIntegrated({ headSha, ancestorOfBase: false, merged: change.merged }) : null;
+}
+
+/**
+ * Is some other work of the session not integrated? The worktrees born since the launch and the branches whose tip is after
+ * it (`closeCandidates`), apart from the launch worktree and its branch. `true`, `false` or `null` (cannot tell).
+ */
+function otherWorkNotIntegrated(ctx, { repo, forge, base, wt, branch, candidates, listed }) {
+  for (const path of candidates.worktrees) {
+    if (path === wt) continue;
+    const status = git(ctx, ['-C', path, 'status', '--porcelain']);
+    if (status.code !== 0) return null;
+    if (status.out.trim() !== '') return true;
+    if (listed.find((item) => item['path'] === path)?.['branch']) continue; // a branch: judged with the branches below
+    const tip = git(ctx, ['-C', path, 'rev-parse', 'HEAD']);
+    const headSha = tip.out.trim();
+    if (tip.code !== 0 || !HEAD_SHA.test(headSha)) return null;
+    const ancestor = git(ctx, ['-C', repo, 'merge-base', '--is-ancestor', headSha, `refs/remotes/origin/${base}`]);
+    if (ancestor.code !== 0 && ancestor.code !== 1) return null;
+    if (ancestor.code === 1) return true;
+  }
+  for (const other of candidates.branches) {
+    if (other === branch) continue;
+    const integrated = branchIntegrated(ctx, { repo, forge, base, branch: other });
+    if (integrated === null) return null;
+    if (integrated === false) return true;
+  }
+  return false;
+}
+
+/** Does another live session have this worktree (or a folder inside it) as its folder? `true`, `false` or `null` (cannot tell). */
+function worktreeShared(others, target, wt) {
+  for (const other of others) {
+    if (other['sessionId'] === target['sessionId']) continue;
+    const { state, cwd } = other;
+    if (!OCCUPYING_STATES.includes(state)) {
+      if (state === 'unknown') return null; // never "not shared" for want of reading what the session occupies
+      continue;
+    }
+    if (typeof cwd !== 'string' || cwd === '') return null;
+    const folder = realOrRaw(cwd);
+    if (folder === wt || inside(folder, wt)) return true;
+  }
+  return false;
+}
+
+/** The cost of a session, `{ durationMs, costUsd, lowerBound }`, or `null` when its transcript or the table of prices cannot be read. */
+function sessionCost(sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return null;
+  let table;
+  try {
+    table = parsePrices(readFileSync(join(TOOL_ROOT, 'scripts', 'task-cost-prices.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+  const read = readSession({ home: homedir(), sessionId });
+  if (read === null) return null;
+  const { report } = taskCost({ id: sessionId, calls: read.calls, firstMs: read.firstMs, lastMs: read.lastMs }, table.prices);
+  return { durationMs: report.durationMs, costUsd: report.costUsd, lowerBound: report.lowerBound };
+}
+
+/** Reads the list of the harness again until the session is gone or has ended, for at most `ctx.stopWaitMs`. An end that cannot be seen is not an end. */
+function waitForStop(ctx, adapter, sessionId) {
+  const limit = performance['now']() + ctx.stopWaitMs;
+  for (;;) {
+    const live = readLive(ctx, adapter, { quiet: true });
+    if (live.readable) {
+      const found = live.sessions.find((session) => session['sessionId'] === sessionId);
+      if (found === undefined || ENDED_STATES.includes(found['state'])) return true;
+    }
+    const left = limit - performance['now']();
+    if (left <= 0) return false;
+    sleep(Math.min(STOP_POLL_MS, left));
+  }
+}
+
+/** The lines of the text of `close-and-clean`: eight at most. */
+function cleanLines({ name, headline, confirmed, reasons, cost, gestures, notJudged }) {
+  const lines = [display`close-and-clean ${name}: ${headline}`];
+  if (reasons.length > 0) lines.push(`reasons: ${reasons.join(', ')}`);
+  if (gestures.length > 0 && notJudged.length > 0) lines.push(`not judged: ${notJudged.join(', ')} (no forge)`);
+  if (cost) lines.push(`cost: ${Math.round(cost.durationMs / 1000)} s, $${cost.costUsd.toFixed(4)}${cost.lowerBound ? ' (lower bound)' : ''}`);
+  for (const { gesture, target, done } of gestures) lines.push(display`${done ? 'done' : confirmed ? 'remaining' : 'planned'}: ${gesture} ${target}`);
+  if (reasons.length > 0) lines.push(`${reasons[0]}: ${reasonAdvice(reasons[0])}`);
+  else if (!confirmed) lines.push(display`to proceed: close-and-clean ${name} --confirm`);
+  return lines.slice(0, 8);
+}
+
+function cmdCleanClose(ctx, values, positionals) {
+  const { 'session-id': sessionIdArg, confirm = false, json, base = 'main', forge: forgeFlag } = values;
+  if (positionals.length !== 1) throw new Usage('close-and-clean: exactly one session name is required');
+  const [name] = positionals;
+  if (forgeFlag !== undefined && !FORGES.includes(forgeFlag)) throw new Usage(`close-and-clean: --forge is one of ${FORGES.join('|')}`);
+  const adapter = requireAdapter(values);
+  if (confirm && ctx.overrideActive && !ctx.testMode) {
+    err('Refused: a test override is set (MAGCC_SESSIONS_HARNESS_BIN or MAGCC_SESSIONS_SETTINGS) and MAGCC_SESSIONS_TEST=1 is not: nothing was stopped, removed or written.\n');
+    return 1;
+  }
+
+  let cost = null;
+  let gestures = [];
+  let notJudged = [];
+  const show = (headline, reasons) => {
+    const shown = { name, headline, confirmed: confirm, reasons, cost, gestures, notJudged };
+    if (json) printJson({ closable: reasons.length === 0, confirmed: confirm, reasons, cost, gestures, notJudged });
+    else if (reasons.length === 0) out(`${cleanLines(shown).join('\n')}\n`);
+    else err(`${cleanLines(shown).join('\n')}\n`);
+    return reasons.length === 0 ? 0 : 1;
+  };
+  const refuse = (reasons) => show('refused', reasons);
+
+  // 1. Which session: a session of the registry, not closed, and not the one that runs this command.
+  const { snap, hookEntries, live } = photograph(ctx, adapter, { record: false });
+  const named = snap.sessions.filter((session) => session['name'] === name && !session['unmanaged'] && session['state'] !== 'closed');
+  const matching = sessionIdArg === undefined ? named : named.filter((session) => session['sessionId'] === sessionIdArg);
+  if (matching.length === 0) return refuse(['session-not-found']);
+  if (matching.length > 1) return refuse(['session-ambiguous']);
+  const [session] = matching;
+  if (!live.readable) return refuse(['facts-unreadable']);
+  const { orchestrator } = snap;
+  const sameId = typeof session['sessionId'] === 'string' && orchestrator?.['sessionId'] === session['sessionId'];
+  const samePid = Number.isInteger(session['pid']) && orchestrator?.['pid'] === session['pid'];
+  if (orchestrator && (sameId || samePid || orchestrator['name'] === session['name'])) return refuse(['self']);
+  const usablePid = Number.isInteger(session['pid']) && session['pid'] > 0;
+  // A session that occupies the worktree without a pid that can be followed cannot be told apart from this one: nothing is judged.
+  if (!usablePid && OCCUPYING_STATES.includes(session['state'])) return refuse(['facts-unreadable']);
+  if (usablePid) {
+    const holds = hasProcessAncestor(session['pid'], ctx.selfPid, (pid) => parentPid(readProcStat(ctx, pid)));
+    if (holds === true) return refuse(['self']);
+    if (holds === null) return refuse(['facts-unreadable']);
+  }
+
+  // 2. The facts. A fact that is not collected stays missing: the guard reads it as unreadable.
+  const facts = { state: session['state'] };
+  const refused = () => refuse(cleanGuard(facts).reasons);
+  const { repo, worktree: launchPath, launchedAt, artifacts } = session;
+  const hookEntry = hookEntries.find((entry) => entry['sessionId'] === session['sessionId']);
+  if (!repo || !launchPath || !launchedAt || hookEntry?.artifactsIncomplete === true) return refused();
+
+  const remote = git(ctx, ['-C', repo, 'config', '--get', 'remote.origin.url']);
+  const forge = remote.code === 0 ? forgeFromRemote(remote.out.trim()) : null;
+  const isLocal = forge !== null && forge['forge'] === 'local';
+  if (forgeFlag === 'none' && !isLocal) {
+    throw new Refusal('forge-none-needs-local-remote', '--forge none is only allowed when the remote is local (a path or a file URL): a forge must be asked for the merge requests');
+  }
+  if (forge === null) return refused();
+  if ((forgeFlag === 'gh' || forgeFlag === 'glab') && forge['forge'] !== forgeFlag) {
+    throw new Refusal('forge-mismatch', `--forge ${forgeFlag} does not match the remote of the repository (${forge['forge']})`);
+  }
+  if (isLocal) notJudged = ['change-open', 'change-not-merged'];
+
+  let refsCommand;
+  try {
+    refsCommand = discoveryCommands({ repo }).find((command) => command['key'] === 'refs');
+  } catch {
+    return refused();
+  }
+  const worktrees = repoWorktrees(ctx, repo);
+  const refs = execute(ctx, refsCommand['argv']);
+  if (worktrees === null || worktrees.length === 0 || refs.code !== 0) return refused();
+  const wt = realOrRaw(launchPath);
+  const mainWorktree = worktrees[0]['path'];
+  facts.linked = worktrees.some((item) => item['path'] === wt) && wt !== mainWorktree;
+  if (!facts.linked || !validBranchName(base)) return refused();
+
+  const current = git(ctx, ['-C', wt, 'branch', '--show-current']);
+  const branch = current.code === 0 ? current.out.trim() : '';
+  if (!validBranchName(branch)) return refused();
+  facts.protectedBranch = [...PROTECTED_BRANCHES, base].includes(branch);
+
+  let commands;
+  try {
+    commands = collectCommands({ repo, forge, base, worktrees: [{ path: wt }], branches: [{ name: branch }] })
+      .filter((command) => command['key'] === 'fetch' || command['key'].startsWith('wt-status:') || command['key'].startsWith('change:'));
+  } catch {
+    return refused();
+  }
+  const outputs = {};
+  for (const { key, argv } of commands) {
+    outputs[key] = execute(ctx, argv, { timeoutMs: 120_000 });
+    if (key === 'fetch' && outputs[key].code !== 0) return refused(); // the facts are those of the remote as it is now
+  }
+  const status = outputs[`wt-status:${wt}`];
+  if (status.code === 0) facts.clean = status.out.trim() === '';
+  if (isLocal) facts.change = 'not-judged';
+  else {
+    let list = null;
+    const asked = outputs[`change:${branch}`];
+    if (asked.code === 0) {
+      try {
+        list = JSON.parse(asked.out);
+      } catch {
+        list = null;
+      }
+    }
+    facts.change = judgeChanges(forge['forge'], list, { branch, base });
+  }
+  const tip = git(ctx, ['-C', wt, 'rev-parse', 'HEAD']);
+  if (tip.code === 0) facts.headSha = tip.out.trim();
+  if (HEAD_SHA.test(facts.headSha ?? '')) {
+    const ancestor = git(ctx, ['-C', repo, 'merge-base', '--is-ancestor', facts.headSha, `refs/remotes/origin/${base}`]);
+    if (ancestor.code === 0 || ancestor.code === 1) facts.ancestorOfBase = ancestor.code === 0;
+  }
+  facts.shared = worktreeShared(live.sessions, session, wt);
+  const candidates = closeCandidates({
+    launchWorktree: wt,
+    artifactWorktrees: Array.from((artifacts ?? []).filter((item) => item['type'] === 'worktree'), (item) => realOrRaw(item['ref'])),
+    hookCwd: typeof hookEntry?.['cwd'] === 'string' ? realOrRaw(hookEntry['cwd']) : null,
+    worktrees: Array.from(worktrees, ({ path, branch: onBranch }) => ({ path, branch: onBranch, born: birthOf(path) })),
+    mainWorktree,
+    launchedAt,
+    refs: refs.out,
+  });
+  facts.otherWork = candidates.ok ? otherWorkNotIntegrated(ctx, { repo, forge, base, wt, branch, candidates, listed: worktrees }) : null;
+
+  const guard = cleanGuard(facts);
+  if (!guard.ok) return refuse(guard.reasons);
+
+  // 3. The cost, read only once nothing else refuses.
+  cost = sessionCost(session['sessionId']);
+  if (cost === null) return refuse(['cost-unreadable']);
+
+  // 4. The gestures: the stop when the session occupies the worktree (done and failed too), then the removal of the worktree and the deletion of the local branch.
+  let stop = null;
+  if (OCCUPYING_STATES.includes(session['state'])) {
+    try {
+      stop = adapter.stopArgv(session['ref']);
+    } catch {
+      return refuse(['facts-unreadable']);
+    }
+    gestures.push({ gesture: 'stop', target: session['ref'], done: false });
+  }
+  const removal = { gesture: 'worktree-remove', target: wt, done: false };
+  const deletion = { gesture: 'branch-d', target: branch, done: false };
+  gestures.push(removal, deletion);
+  if (!confirm) return show('closable', []);
+
+  if (stop) {
+    const stopped = execute(ctx, stop, { timeoutMs: 60_000, harness: true });
+    if (stopped.code !== 0 || !waitForStop(ctx, adapter, session['sessionId'])) return refuse(['stop-failed']);
+    gestures[0].done = true;
+  }
+  appendEvent(ctx, { event: 'closed', name: session['name'], ref: session['ref'] ?? undefined, sessionId: session['sessionId'] ?? undefined, state: 'closed' });
+
+  // Never --force, never -D, never the branch of the remote: a gesture that fails ends the cleaning.
+  const cleaned = { event: 'cleaned', name: session['name'], ref: session['ref'] ?? undefined, sessionId: session['sessionId'] ?? undefined, cost };
+  const removed = execute(ctx, ['git', '-C', repo, 'worktree', 'remove', wt], { timeoutMs: 120_000 });
+  if (removed.code === 0) {
+    removal.done = true;
+    cleaned['worktree'] = wt;
+    const deleted = execute(ctx, ['git', '-C', repo, 'branch', '-d', '--', branch], { timeoutMs: 60_000 });
+    if (deleted.code === 0) {
+      deletion.done = true;
+      cleaned['branch'] = branch;
+    }
+  }
+  const complete = removal.done && deletion.done;
+  appendEvent(ctx, { ...cleaned, partial: !complete });
+  return show(complete ? 'done' : 'partial', complete ? [] : ['partial-cleanup']);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -877,6 +1229,13 @@ const COMMANDS = {
     positionals: 1,
     run: cmdClose,
   },
+  'close-and-clean': {
+    options: {
+      ...COMMON, 'session-id': { type: 'string' }, confirm: { type: 'boolean' }, json: { type: 'boolean' }, base: { type: 'string' }, forge: { type: 'string' },
+    },
+    positionals: 1,
+    run: cmdCleanClose,
+  },
   list: { options: { ...COMMON, json: { type: 'boolean' } }, run: cmdList },
 };
 
@@ -892,7 +1251,7 @@ function cmdList(ctx, values) {
 }
 
 function usageError(message) {
-  err(`${message}\n${USAGE}`);
+  err(display`${message}\n` + USAGE);
   return 2;
 }
 
@@ -917,10 +1276,10 @@ export function run(argv) {
       return usageError(error['message']);
     }
     if (error instanceof Refusal) {
-      err(`Refused (${error.refusal}): ${error['message']}\n`);
+      err(display`Refused (${error.refusal}): ${error['message']}\n`);
       return 1;
     }
-    err(`Failed: ${error?.['message'] ?? error}\n`);
+    err(display`Failed: ${error?.['message'] ?? error}\n`);
     return 1;
   }
 }

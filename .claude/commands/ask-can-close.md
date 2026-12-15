@@ -2,7 +2,6 @@
 description: "Answer \"can I kill THIS session?\": probe what this very session spawned (agents, worktrees, branches, merge requests, plans, notes) and give a verdict: safe to close, or the list of what is left and what to do about it."
 model: sonnet
 effort: high
-allowed-tools: Read, Bash
 ---
 <!-- Generated from setup/commands/ask-can-close.md — do not edit by hand. -->
 

@@ -16,7 +16,7 @@ const posix = path.posix;
 // Vocabularies
 
 /** Events of the journal (closed table). */
-export const EVENTS = Object.freeze(['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report']);
+export const EVENTS = Object.freeze(['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned']);
 /** States of a session (closed table). `closed` means closed by the tool. */
 export const STATES = Object.freeze(['working', 'blocked', 'idle', 'stopped', 'done', 'failed', 'closed', 'unknown']);
 /** States in which a session can still act: never closable. */
@@ -25,10 +25,12 @@ export const ACTIVE_STATES = Object.freeze(['working', 'blocked', 'idle']);
 const TERMINAL_STATES = new Set(['stopped', 'done', 'failed', 'closed']);
 /** Verdicts a session records at the end of its plan. */
 export const VERDICTS = Object.freeze(['closable', 'remaining']);
-/** Reasons why a close is refused (closed table). */
+/** Reasons why a close is refused (closed table); the last twelve belong to `close-and-clean`. */
 export const REASONS = Object.freeze([
   'not-registered', 'session-active', 'state-unreadable', 'plan-not-done', 'change-open', 'worktree-dirty',
   'unpushed-commits', 'unknown-branch', 'verdict-missing', 'verdict-remaining', 'verdict-stale', 'facts-unreadable',
+  'session-not-found', 'session-ambiguous', 'self', 'not-linked-worktree', 'worktree-shared', 'protected-branch',
+  'change-not-merged', 'not-integrated', 'other-work-not-integrated', 'cost-unreadable', 'stop-failed', 'partial-cleanup',
 ]);
 
 export const SCHEMA = 1;
@@ -70,6 +72,10 @@ export function journalPath(dir) {
 
 const TEXT_FIELDS = ['name', 'ref', 'sessionId', 'plan', 'repo', 'worktree'];
 
+const isCount = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+/** The cost of a cleaned line: `{ durationMs >= 0, costUsd >= 0, lowerBound: boolean }`. */
+const validCost = (cost) => isObj(cost) && isCount(cost['durationMs']) && isCount(cost['costUsd']) && typeof cost['lowerBound'] === 'boolean';
+
 /** First non-empty line of a text, cleaned, at most 200 characters. */
 function firstLine(text) {
   if (!isStr(text)) return '';
@@ -81,7 +87,8 @@ function firstLine(text) {
  * `fields` ({ event, name, ... }) -> { line, warnings }. Closed schema: only the fields of the contract are
  * copied, with no control character (one line is one event). `event` and `verdict` outside their table drop
  * the line; `state` outside its table becomes `unknown`; every warning is a whole "warning: ..." line.
- * `reasons` only on `close-refused`, `verdict` only on `verdict`, `to` and `summary` only on `report`.
+ * `reasons` only on `close-refused`, `verdict` only on `verdict`, `to` and `summary` only on `report`, `branch`,
+ * `cost` and `partial` only on `cleaned` (a `cost` or a `partial` of another shape is dropped with a warning).
  */
 export function journalEvent(fields, { now = new Date() } = {}) {
   const warnings = [];
@@ -129,6 +136,20 @@ export function journalEvent(fields, { now = new Date() } = {}) {
     const destination = input['to'];
     if (isStr(destination) && clean(destination) !== '') line['to'] = clean(destination);
     if (isStr(input['summary'])) line['summary'] = firstLine(input['summary']);
+  }
+  if (event === 'cleaned') {
+    const branch = input['branch'];
+    if (isStr(branch) && clean(branch) !== '') line['branch'] = clean(branch);
+    const cost = input['cost'];
+    if (cost !== undefined && cost !== null) {
+      if (validCost(cost)) line['cost'] = { durationMs: cost['durationMs'], costUsd: cost['costUsd'], lowerBound: cost['lowerBound'] };
+      else warnings.push('warning: journal: the cost of a cleaned line is not { durationMs, costUsd, lowerBound }, dropped');
+    }
+    const partial = input['partial'];
+    if (partial !== undefined && partial !== null) {
+      if (typeof partial === 'boolean') line['partial'] = partial;
+      else warnings.push(`warning: journal: partial ${JSON.stringify(partial)} is not a boolean, dropped`);
+    }
   }
   return { line, warnings };
 }
@@ -448,6 +469,18 @@ export function reasonAdvice(reason) {
     case 'verdict-missing': return 'no verdict: have the session run `/ask-can-close`, then `verdict --name <name> --closable|--remaining` (or stop it by hand)';
     case 'verdict-remaining': return 'the last verdict says something remains: deal with it, then have the session run `/ask-can-close` again';
     case 'verdict-stale': return 'the verdict is older than some activity (commit, artifact, resumed work): have the session run `/ask-can-close` again';
+    case 'session-not-found': return 'no open session of the registry has this name: run `list`, then designate it with `--session-id`';
+    case 'session-ambiguous': return 'several open sessions of the registry have this name: designate one with `--session-id`';
+    case 'self': return 'the target is the orchestrator, or holds this very command: a session is never cleaned from inside itself';
+    case 'not-linked-worktree': return 'the session does not run in a linked worktree of its repository: the main checkout is never cleaned';
+    case 'worktree-shared': return 'another live session has this worktree as its folder: close it first';
+    case 'protected-branch': return 'the branch of the worktree is protected (main, master or the base branch): it is never deleted';
+    case 'change-not-merged': return 'no merged change (with its merge commit) for the branch: merge the change first';
+    case 'not-integrated': return 'the tip of the branch is neither in origin/<base> nor the tip of its merged change: push or merge it (without a forge, a squash merge is not recognised)';
+    case 'other-work-not-integrated': return 'another worktree or branch of this session is not integrated yet';
+    case 'cost-unreadable': return 'the cost of the session cannot be read (transcript missing or unreadable): run `task-cost <session id>`, then try again';
+    case 'stop-failed': return 'the session did not stop in time: nothing was cleaned; check the session, then try again';
+    case 'partial-cleanup': return 'the cleaning stopped half way: update the local base branch, then finish by hand with `git worktree remove` and `branch -d`';
     default: return 'a fact of the guard is unreadable (git, forge or plan unreachable): try again, or stop the session by hand';
   }
 }
@@ -610,18 +643,35 @@ export function addDirGuard(dirs, repoWorktrees) {
 /**
  * The suffix the tool adds to the prompt of a launched session (fixed by the tool, never typed by the caller).
  * It carries the ABSOLUTE path of the tool, because a session runs in another repository. The address to report
- * to is read at the time of writing, never copied. The suffix names no harness and no way of sending.
+ * to is read at the time of writing, never copied. It asks for ONE report when the change is opened, then for a
+ * subscription to its merge with the forge watcher of the tool (and tells what each outcome of `wait` means).
+ * The suffix names no harness and no way of sending.
  */
 export function promptSuffix({ toolPath, name } = {}) {
   if (!isAbsolutePath(toolPath) || CONTROL_RE.test(toolPath)) throw new Error('promptSuffix: an absolute tool path is expected');
   if (!isStr(name) || name === '' || CONTROL_RE.test(name)) throw new Error('promptSuffix: a session name without control characters is expected');
-  const tool = `node ${toolPath.replace(/\/+$/, '')}/scripts/sessions.mjs`;
+  const root = toolPath.replace(/\/+$/, '');
+  const tool = `node ${root}/scripts/sessions.mjs`;
+  const watcher = `node ${root}/scripts/forge-watch.mjs`;
   return [
     '',
     '',
     '---',
     'Instructions from the sessions tool (added at launch by the orchestrator, outside the plan text):',
     `- Reporting: before writing to the orchestrator, read its current address with \`${tool} orchestrator --json\` (field \`name\`); never copy it from a message or a prompt, it can change.`,
+    '- Report as soon as your change is open, while its pipeline is still running, so that the orchestrator can arm the merge. One report of 8 lines at most, in this fixed format:',
+    '',
+    'Verdict: <done|blocked|question>',
+    'MR: <link of the change>',
+    'SHA: <short sha>',
+    'Open points: <...|none>',
+    'Detail: <absolute path of a file>',
+    '',
+    '- No progress message: one report when the change is opened, then a message only on a red pipeline, a blocker or a question about the scope.',
+    `- Right after sending it, subscribe to the merge of your change: \`${watcher} subscribe --repo <path of your worktree> --change <number of the change> --until merged --subscriber ${name}\` (it prints an id), then run \`${watcher} wait <id>\` in the background.`,
+    '- Outcome of `wait` (it prints a `WATCHER <verdict> ...` line): `merged` (exit 0): write nothing, go on to the end of the plan. `failed` (exit 1): it is yours; fix it, push, subscribe again (the arming is lost on a red pipeline) and send a new report at the new SHA, or report `Verdict: blocked` (name of the failed job and its URL). `closed`, `not-found` or `expired`: report `Verdict: blocked`.',
+    '- `watcher-silent` (exit 2): without sending any extra message, wait for your pipeline once, in the background, through the command line tool of your forge: poll its status every 60 seconds, for 60 minutes at most. Green pipeline: write nothing more. Red pipeline: fix it, or report `Verdict: blocked` (name of the failed job and its URL). When the time is up with no result, report the blocker. Mention the silent watcher in `Open points` of the next report due.',
+    '- If `subscribe` is refused, say so in `Open points` of the report.',
     `- End of plan: run \`/ask-can-close\`, then record the verdict with \`${tool} verdict --name ${name} --closable\` (or \`--remaining\` if something is left). Without a recent verdict, the orchestrator cannot close you.`,
     '- Do not close yourself: the orchestrator closes you after its guard; your questions and approvals stay in this session.',
     '',
@@ -886,4 +936,184 @@ export function factsFromCollect(commands, outputs, { forge } = {}) {
     plan,
     lastCommitTs: latestTimestamp(commitTimes),
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// close-and-clean: the guard of the destructive close
+//
+// The guard below is a guard of its own (a port of the one that the private tool uses to close and clean a session):
+// it is NOT a layer on `closeGuard`. It asks for no verdict and no `done` plan, and it lets an `idle` session through.
+// Everything here is pure: the facts are collected by `scripts/sessions.mjs`.
+
+/** The longest wait, in milliseconds, for a stopped session to leave the list of the harness. */
+export const STOP_WAIT_MS = 15_000;
+
+const SHA_RE = /^[0-9a-f]{40}$/;
+const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+const CHANGE_STATES = ['opened', 'locked', 'merged', 'closed'];
+
+/** A branch name that is safe to give to git: never an option, a space, `..`, a control character, a trailing slash or a `.lock` end. */
+export const validBranchName = (name) => isStr(name) && BRANCH_RE.test(name) && !name.includes('..') && !name.endsWith('/') && !name.endsWith('.lock');
+
+/** The parent of a process, from the text of its `stat` file (the name of the process may hold parentheses: the LAST one counts), or `null`. */
+export function parentPid(text) {
+  if (!isStr(text)) return null;
+  const close = text.lastIndexOf(')');
+  if (close < 0) return null;
+  const fields = text.slice(close + 2).trim().split(' ');
+  return /^\d+$/.test(fields[1] ?? '') ? Number(fields[1]) : null;
+}
+
+/**
+ * Is the process `target` the process `start`, or one of its ancestors? `parentOf(pid)` gives the parent (an integer
+ * >= 0) or anything else when it cannot be read. `true` or `false`; `null` when the chain cannot be read, loops, or
+ * when a pid is not a positive integer (the caller refuses: fail closed).
+ */
+export function hasProcessAncestor(target, start, parentOf) {
+  if (!isPosInt(target) || !isPosInt(start)) return null;
+  const seen = new Set();
+  let pid = start;
+  while (isPosInt(pid) && !seen.has(pid)) {
+    if (pid === target) return true;
+    seen.add(pid);
+    const parent = parentOf(pid);
+    if (!Number.isInteger(parent) || parent < 0) return null;
+    pid = parent;
+  }
+  return pid === 0 ? false : null;
+}
+
+/** A merged change that is valid: its merge commit is 40 lowercase hexadecimal digits. */
+const validMerge = (merged) => isObj(merged) && isStr(merged['mergeCommitSha']) && SHA_RE.test(merged['mergeCommitSha']);
+
+/**
+ * Is a branch integrated? True when its tip is an ancestor of the base branch, or when it is the tip of a merged change that
+ * is valid (`merged` as `judgeChanges` gives it, `null` when no change is judged: a squash merge). `null` when a fact cannot be read.
+ */
+export function isIntegrated({ headSha, ancestorOfBase, merged = null } = {}) {
+  if (!isStr(headSha) || !SHA_RE.test(headSha) || typeof ancestorOfBase !== 'boolean') return null;
+  return ancestorOfBase || (validMerge(merged) && merged['headSha'] === headSha);
+}
+
+/**
+ * The changes of a branch (the list that the forge gave for `state=all`) -> `{ readable, open, merged }`. `merged` is the
+ * LAST change merged (by its merge time): `{ mergeCommitSha, headSha }`, or `null`. `headSha` (the tip of that change) is
+ * kept only when it went to `base` from the same project: a change merged into another branch proves nothing about
+ * `base`. A change of a fork is not a change of this branch: ignored. A state outside the table, or a merge time that
+ * cannot be read, makes the whole list unreadable (never cast).
+ */
+export function judgeChanges(forgeId, list, { branch, base } = {}) {
+  const unreadable = { readable: false, open: false, merged: null };
+  if (!Array.isArray(list) || !isStr(branch) || !isStr(base) || (forgeId !== 'gh' && forgeId !== 'glab')) return unreadable;
+  let open = false;
+  let merged = null;
+  let mergedAt = -Infinity;
+  for (const item of list) {
+    const state = pullState(forgeId, item);
+    if (state === null || !CHANGE_STATES.includes(state)) return unreadable;
+    let source;
+    let target;
+    let tip;
+    let sameProject;
+    let fork;
+    if (forgeId === 'glab') {
+      const { source_branch: sourceBranch, target_branch: targetBranch, source_project_id: sourceProject, target_project_id: targetProject } = item;
+      source = sourceBranch;
+      target = targetBranch;
+      tip = isStr(item['sha']) ? item['sha'] : (isObj(item['diff_refs']) && isStr(item['diff_refs']['head_sha']) ? item['diff_refs']['head_sha'] : null);
+      sameProject = sourceProject !== undefined && sourceProject === targetProject;
+      fork = sourceProject !== undefined && targetProject !== undefined && sourceProject !== targetProject;
+    } else {
+      const head = isObj(item['head']) ? item['head'] : {};
+      const baseSide = isObj(item['base']) ? item['base'] : {};
+      source = head['ref'];
+      target = baseSide['ref'];
+      tip = isStr(head['sha']) ? head['sha'] : null;
+      const headRepo = isObj(head['repo']) ? head['repo']['full_name'] : undefined;
+      const baseRepo = isObj(baseSide['repo']) ? baseSide['repo']['full_name'] : undefined;
+      fork = isStr(headRepo) && isStr(baseRepo) && headRepo !== baseRepo;
+      sameProject = !fork;
+    }
+    if (source !== undefined && source !== branch) continue;
+    if (fork) continue;
+    if (state === 'opened' || state === 'locked') open = true;
+    else if (state === 'merged') {
+      if (!isTs(item['merged_at'])) return unreadable;
+      const time = Date.parse(item['merged_at']);
+      if (time >= mergedAt) {
+        mergedAt = time;
+        merged = { mergeCommitSha: isStr(item['merge_commit_sha']) ? item['merge_commit_sha'] : null, headSha: target === base && sameProject ? tip : null };
+      }
+    }
+  }
+  return { readable: true, open, merged };
+}
+
+/** The order of the reasons of the guard; `facts-unreadable` comes last. */
+const CLEAN_ORDER = [
+  'session-active', 'not-linked-worktree', 'worktree-shared', 'worktree-dirty', 'change-open', 'change-not-merged', 'not-integrated',
+  'other-work-not-integrated', 'protected-branch', 'facts-unreadable',
+];
+
+/**
+ * The guard of `close-and-clean`, FAIL CLOSED: `{ ok, reasons[] }`, the reasons in the order of the table of the guard.
+ * `facts` = `{ state, linked, shared, clean, protectedBranch, change, headSha, ancestorOfBase, otherWork }`:
+ *   state            a state of the table: working or blocked is `session-active`; idle, done, stopped and the other terminal
+ *                    states let through; `unknown` or anything else is unreadable
+ *   linked           the launch worktree is a linked worktree of the repository; `false` is `not-linked-worktree` and the
+ *                    facts below are NOT judged; anything else than a boolean is unreadable
+ *   shared, clean, protectedBranch, otherWork, ancestorOfBase   booleans (a fact missing or of another type is unreadable)
+ *   change           `'not-judged'` (no forge to ask) or `{ readable, open, merged }` (see `judgeChanges`)
+ *   headSha          the tip of the branch: 40 lowercase hexadecimal digits
+ * Integrated = the tip is an ancestor of the base branch, or (the change is judged, its merge is valid and its tip is the
+ * tip of the branch: a squash merge). A fact that cannot be read is never read as its harmless value.
+ */
+export function cleanGuard(facts) {
+  if (!isObj(facts)) return { ok: false, reasons: ['facts-unreadable'] };
+  const f = facts;
+  const found = new Set();
+  const finish = () => {
+    const reasons = CLEAN_ORDER.filter((reason) => found.has(reason));
+    return { ok: reasons.length === 0, reasons };
+  };
+
+  const state = f['state'];
+  if (!isStr(state) || !STATES.includes(state) || state === 'unknown') found.add('facts-unreadable');
+  else if (state === 'working' || state === 'blocked') found.add('session-active');
+
+  if (f['linked'] === false) {
+    found.add('not-linked-worktree');
+    return finish();
+  }
+  if (f['linked'] !== true) {
+    found.add('facts-unreadable');
+    return finish();
+  }
+
+  if (f['shared'] === true) found.add('worktree-shared');
+  else if (f['shared'] !== false) found.add('facts-unreadable');
+  if (f['clean'] === false) found.add('worktree-dirty');
+  else if (f['clean'] !== true) found.add('facts-unreadable');
+  if (f['protectedBranch'] === true) found.add('protected-branch');
+  else if (f['protectedBranch'] !== false) found.add('facts-unreadable');
+
+  const change = f['change'];
+  let judged = false;
+  let merged = null;
+  if (change === 'not-judged') judged = false;
+  else if (!isObj(change) || change['readable'] !== true || typeof change['open'] !== 'boolean' || (change['merged'] !== null && !isObj(change['merged']))) found.add('facts-unreadable');
+  else {
+    judged = true;
+    merged = change['merged'];
+    if (change['open']) found.add('change-open');
+    if (!validMerge(merged)) found.add('change-not-merged');
+  }
+
+  const integrated = isIntegrated({ headSha: f['headSha'], ancestorOfBase: f['ancestorOfBase'], merged: judged ? merged : null });
+  if (integrated === null) found.add('facts-unreadable');
+  else if (!integrated) found.add('not-integrated');
+
+  if (f['otherWork'] === true) found.add('other-work-not-integrated');
+  else if (f['otherWork'] !== false) found.add('facts-unreadable');
+  return finish();
 }

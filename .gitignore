@@ -1,3 +1,4 @@
 node_modules/
 .magcc/
 tmp/
+/.claude/settings[.]local[.]json

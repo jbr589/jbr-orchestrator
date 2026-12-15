@@ -17,15 +17,28 @@ import { updateSessionEntry } from './lib/sessions-registry.mjs';
 /** Closed vocabulary: a type outside it is discarded with a warning. */
 const ARTIFACT_TYPES = ['idea', 'plan', 'mr', 'worktree', 'branch'];
 
-/** URL of a created GitLab merge request (the "new" form of the link has no number). */
-const MR_URL_RE = /https?:\/\/\S+\/-\/merge_requests\/\d+/;
+const MAX_ARTIFACTS = 100;
+const MAX_REF_LENGTH = 2048;
+const CONTROL_G = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+const MR_PATH_RE = /\/-\/merge_requests\/\d+/;
+const PR_PATH_RE = /\/pull\/\d+/;
 
-/** URL of a created GitHub pull request. */
-const PR_URL_RE = /https?:\/\/\S+\/pull\/\d+/;
+function requestUrl(text, pathPattern) {
+  // Consume each URL candidate once. A missing request path never restarts the
+  // scan at the next "https://" inside the same candidate.
+  for (const [candidate] of text.matchAll(/https?:\/{2}[^\s\u0000-\u001f\u007f-\u009f]+/g)) {
+    if (candidate.length > MAX_REF_LENGTH) continue;
+    const path = pathPattern.exec(candidate);
+    if (path && path.index > candidate.indexOf('://') + 3) {
+      return candidate.slice(0, path.index + path[0].length);
+    }
+  }
+  return null;
+}
 
 /** An explicit failure in the output: safety net, see the header. */
 function looksLikeFailureText(text) {
-  return /\bfatal:|(?:^|\n)\s*error:/i.test(text);
+  return /\bfatal:|(?:^|\n)[^\S\r\n]*error:/i.test(text);
 }
 
 /** A response that says it was refused: safety net as well. */
@@ -83,11 +96,11 @@ function detectFromBash(payload) {
   // Merge request (glab, or a push with the merge-request option) or pull request (gh):
   // the URL of the created request must be in the output.
   if (command.includes('glab mr create') || command.includes('merge_request.create')) {
-    const url = combined.match(MR_URL_RE)?.[0];
+    const url = requestUrl(combined, MR_PATH_RE);
     return url ? { type: 'mr', ref: url } : null;
   }
   if (command.includes('gh pr create')) {
-    const url = combined.match(PR_URL_RE)?.[0];
+    const url = requestUrl(combined, PR_PATH_RE);
     return url ? { type: 'mr', ref: url } : null;
   }
 
@@ -108,21 +121,30 @@ function detectFromBash(payload) {
 /**
  * Appends `{ type, ref, at }` to the entry of the session. A type outside the vocabulary is
  * discarded with a WARN on stderr; an entry that does not exist is left alone (the session is not
- * tracked); a `type:ref` already present is not written again.
+ * tracked); a `type:ref` already present is not written again. Keep the 100 newest artifacts.
  */
 export function recordArtifact(sessionId, type, ref) {
   if (!ARTIFACT_TYPES.includes(type)) {
     console.warn(`WARN artifacts: type "${type}" is outside the vocabulary (${ARTIFACT_TYPES.join('|')}), discarded.`);
     return;
   }
-  if (typeof ref !== 'string' || !ref) return;
+  if (typeof ref !== 'string') return;
+  const cleanRef = ref.replace(CONTROL_G, '?').trim().slice(0, MAX_REF_LENGTH);
+  if (!cleanRef) return;
+  const changedRef = cleanRef !== ref && (type === 'branch' || type === 'worktree');
 
   updateSessionEntry(sessionId, (prev) => {
     if (!prev || typeof prev !== 'object') return undefined;
-    const list = Array.isArray(prev.artifacts) ? prev.artifacts : [];
-    const key = `${type}:${ref}`;
-    if (list.some((item) => item && `${item['type']}:${item['ref']}` === key)) return undefined;
-    return { ...prev, artifacts: [...list, { type, ref, at: new Date().toISOString() }] };
+    const prevList = Array.isArray(prev.artifacts) ? prev.artifacts : [];
+    const list = prevList.slice(-MAX_ARTIFACTS);
+    const duplicate = list.some((item) => item?.type === type && item.ref === cleanRef);
+    const overflow = prevList.length > MAX_ARTIFACTS || (!duplicate && list.length === MAX_ARTIFACTS);
+    if (duplicate && !overflow && (!changedRef || prev.artifactsIncomplete)) return undefined;
+    const artifacts = duplicate ? list
+      : [...list.slice(1 - MAX_ARTIFACTS), { type, ref: cleanRef, at: new Date().toISOString() }];
+    const next = { ...prev, artifacts };
+    if (overflow || changedRef) next.artifactsIncomplete = true;
+    return next;
   });
 }
 

@@ -1,0 +1,15 @@
+# Version updates are read here, never merged: a public pull request would add a branch that the
+# release gate refuses on its next fresh-clone run. The limit of 0 keeps the updates listed in the
+# dependency graph and alerts on, without opening pull requests.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0

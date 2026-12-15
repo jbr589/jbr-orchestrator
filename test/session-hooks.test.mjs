@@ -11,7 +11,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -70,6 +70,14 @@ function runHook(name, stdin, env = {}) {
 
 // ---------------------------------------------------------------------------------------------
 describe('sessions-registry: where the entries live', () => {
+  it('SY-15: creates a private registry directory and private entries', { skip: process.platform === 'win32' }, () => {
+    const registry = join(dir, 'registry');
+    process.env.MAGCC_SESSIONS_DIR = registry;
+    startEvaluate({ session_id: 'private' });
+    assert.equal(statSync(registry).mode & 0o777, 0o700);
+    assert.equal(statSync(join(registry, 'private.json')).mode & 0o777, 0o600);
+  });
+
   it('uses MAGCC_SESSIONS_DIR when it is set', () => {
     assert.equal(sessionsDir(), dir);
   });
@@ -229,7 +237,7 @@ describe('session-start', () => {
     assert.equal(readEntry('team_a_b_c')['sessionId'], 'team_a_b_c');
   });
 
-  it('uses the same key as the plan marker, for an id outside the safe alphabet', () => {
+  it('uses the registry key derived from an id outside the safe alphabet', () => {
     const payload = { session_id: 'x y/z', cwd: '/work/alpha' };
     startEvaluate(payload);
     assert.equal(deriveSessionKey(payload), 'x_y_z');
