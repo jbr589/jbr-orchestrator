@@ -5,6 +5,39 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-17
+
+jbr-orchestrator 0.7.0 compiles with `@jbr589/magcc` 0.2.0.
+
+### Added
+
+- A fleet manager, `scripts/manager.mjs`, and the `/manager` command: across the repositories of a
+  configured scope, it reports what needs attention and proposes one action at a time. It is read only:
+  git commands are `git --no-optional-locks -C <absolute path> ...` with a reading verb, forge requests
+  are GETs, and no file is written (there is no `--out`). Flags: `--json`, `--forge`, `--config <path>`.
+  Exit codes: 0 report, 1 configuration refused, 2 usage.
+- Fourteen finding kinds in two roles. Hygiene: `worktree-removable`, `worktree-to-check`,
+  `worktree-protected`, `branch-never-pushed`, `branch-ahead`, `uncommitted`, `change-open`,
+  `pipeline-failed`, `forge-unavailable`, `protections-unreadable`, `session-stale`. Conflicts:
+  `same-plan`, `same-branch`, `checkout-off-default`. A worktree is proposed for removal only when it is
+  idle, its branch is proved merged by the forge, no open change has that branch, nothing protects it
+  and every protection could be read.
+- A configuration file, `.orchestrator/manager.json`, with a `schemaVersion` of 1 and closed keys:
+  `scope` (`include` lists the repositories, `exclude` always wins, any other key in `scope` refuses the
+  file), `protect.paths`, `thresholds.worktreeStaleDays` and `detectors.disable`. With no configuration
+  the scope is the current repository alone, with a warning. What is out of the scope is counted in
+  the report and never named.
+- A versioned report (`schemaVersion` 1, a fixed order of keys, findings in a total order), a pure core
+  (`scripts/lib/manager-core.mjs`) with an injectable table of texts, and a collection with injected
+  dependencies (`scripts/lib/manager-collect.mjs`). Forges: `gh`, `glab` and `none`.
+- `docs/manager.md`: the configuration, the three laws of the scope, the report, the detectors, the
+  protections and the guarantees of a read-only command.
+- The scope is held on every path: a worktree under an excluded path, a plan reference (absolute, `~/`
+  or relative with a parent segment) that is outside the included repositories, and an excluded worktree
+  that holds a branch are counted and never named, a name that a command refuses skips what it names with
+  an anonymous warning, and the commands in a proposal are quoted for a shell when a value is not made of
+  safe characters, with a `--` before a name that starts with a dash. A protected worktree is reported as protected alone.
+
 ## [0.6.0] - 2026-12-15
 
 jbr-orchestrator 0.6.0 compiles with `@jbr589/magcc` 0.2.0.

@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "home": "/srv/u1",
+  "forge": true,
+  "scope": { "included": ["alpha", "beta"], "excludedCount": 0, "excludedPaths": [] },
+  "repos": [
+    {
+      "repo": "alpha",
+      "commonDir": "/srv/u1/src/alpha/.git",
+      "changeUrlPrefix": "https://example.com/org/alpha/-/merge_requests/",
+      "forgeLabel": "example.com/org/alpha",
+      "main": { "path": "/srv/u1/src/alpha", "branch": "main", "head": "abc1234", "defaultBranch": "main", "status": [" M a.txt", "?? b.txt"] },
+      "branches": [
+        { "name": "main", "upstream": "origin/main", "upstreamGone": false, "originRef": true, "ahead": 0, "unpushed": 0 },
+        { "name": "feat/never", "upstream": null, "upstreamGone": false, "originRef": false, "ahead": null, "unpushed": 2 },
+        { "name": "feat/ahead", "upstream": "origin/feat/ahead", "upstreamGone": false, "originRef": true, "ahead": 3, "unpushed": 0 }
+      ],
+      "worktrees": [
+        { "path": "/srv/u1/wt/alpha-done", "branch": "feat/done", "head": "d0d0d0d", "prunable": false, "lastActivityAt": "2026-10-31T12:00:00.000Z", "status": [] },
+        { "path": "/srv/u1/wt/alpha-live", "branch": "feat/live", "head": "1111111", "prunable": false, "lastActivityAt": "2026-11-17T12:00:00.000Z", "status": [] },
+        { "path": "/srv/u1/wt/alpha-detached", "branch": null, "head": "2222222", "prunable": false, "lastActivityAt": "2026-11-27T12:00:00.000Z", "status": [] }
+      ],
+      "forgeFacts": {
+        "ok": true,
+        "error": null,
+        "openChanges": [
+          { "number": 12, "title": "Add the thing", "sourceBranch": "feat/open", "url": "https://example.com/org/alpha/-/merge_requests/12", "pipeline": "failed" }
+        ],
+        "defaultPipeline": { "status": "success", "url": "https://example.com/org/alpha/-/pipelines/9" },
+        "mergedBranches": ["feat/done", "feat/live"]
+      }
+    },
+    {
+      "repo": "beta",
+      "commonDir": "/srv/u1/src/beta/.git",
+      "changeUrlPrefix": "https://example.com/org/beta/-/merge_requests/",
+      "forgeLabel": "example.com/org/beta",
+      "main": { "path": "/srv/u1/src/beta", "branch": "feat/odd", "head": "fedcba9", "defaultBranch": "main", "status": [] },
+      "branches": [
+        { "name": "main", "upstream": "origin/main", "upstreamGone": false, "originRef": true, "ahead": 0, "unpushed": 0 },
+        { "name": "feat/odd", "upstream": "origin/feat/odd", "upstreamGone": false, "originRef": true, "ahead": 0, "unpushed": 0 }
+      ],
+      "worktrees": [],
+      "forgeFacts": { "ok": false, "error": "HTTP 500", "openChanges": [], "defaultPipeline": null, "mergedBranches": [] }
+    }
+  ],
+  "sessions": {
+    "readable": true,
+    "entries": [
+      {
+        "sessionId": "s1", "pid": 4242, "status": "open", "startedAt": "2026-12-17T08:00:00.000Z", "alive": true, "display": "alive",
+        "cwd": "/srv/u1/wt/alpha-live", "cwdCommonDir": "/srv/u1/src/alpha/.git", "cwdWorktree": "/srv/u1/wt/alpha-live", "cwdBranch": "feat/live",
+        "artifacts": [{ "type": "plan", "ref": "plan-x" }],
+        "resolvedWorktrees": []
+      },
+      {
+        "sessionId": "s2", "pid": 4243, "status": "open", "startedAt": "2026-12-17T09:00:00.000Z", "alive": true, "display": "alive",
+        "cwd": "/srv/u1/wt/alpha-live", "cwdCommonDir": "/srv/u1/src/alpha/.git", "cwdWorktree": "/srv/u1/wt/alpha-live", "cwdBranch": "feat/live",
+        "artifacts": [{ "type": "plan", "ref": "plan-x" }],
+        "resolvedWorktrees": []
+      },
+      {
+        "sessionId": "s3", "pid": 4244, "status": "open", "startedAt": "2026-12-10T09:00:00.000Z", "alive": false, "display": "unknown",
+        "cwd": "/srv/u1/src/alpha", "cwdCommonDir": "/srv/u1/src/alpha/.git", "cwdWorktree": null, "cwdBranch": "main",
+        "artifacts": [],
+        "resolvedWorktrees": []
+      }
+    ]
+  },
+  "protections": {
+    "sources": [{ "source": "sessions", "readable": true }],
+    "referencedPaths": [],
+    "withinPaths": []
+  }
+}

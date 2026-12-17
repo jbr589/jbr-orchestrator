@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "home": "/srv/u1",
+  "forge": false,
+  "scope": { "included": ["alpha"], "excludedCount": 0, "excludedPaths": [] },
+  "repos": [
+    {
+      "repo": "alpha",
+      "commonDir": "/srv/u1/src/alpha/.git",
+      "changeUrlPrefix": "https://example.com/org/alpha/-/merge_requests/",
+      "forgeLabel": "example.com/org/alpha",
+      "main": { "path": "/srv/u1/src/alpha", "branch": "main", "head": "abc1234", "defaultBranch": "main", "status": [] },
+      "branches": [
+        { "name": "main", "upstream": "origin/main", "upstreamGone": false, "originRef": true, "ahead": 0, "unpushed": 0 }
+      ],
+      "worktrees": []
+    }
+  ],
+  "sessions": { "readable": true, "entries": [] },
+  "protections": {
+    "sources": [{ "source": "sessions", "readable": true }],
+    "referencedPaths": [],
+    "withinPaths": []
+  }
+}

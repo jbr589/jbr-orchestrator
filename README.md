@@ -10,7 +10,7 @@ reviewed and ported by hand.
 ## Why
 
 Most "agent setups" are a folder of prompts tied to one tool. This one is a worked example of the
-opposite: seven role-typed agents, nine commands, five always-loaded guardrails, a handful of
+opposite: seven role-typed agents, ten commands, five always-loaded guardrails, a handful of
 guard hooks and a session registry, defined in one neutral source and compiled to each target,
 with the losses of each target stated instead of hidden. It shows that `magcc` can produce a real
 orchestrator, not only a toy.
@@ -29,12 +29,12 @@ harness exposes. The opencode output is compiled on `github-copilot` ids and the
 | Part | Content |
 |---|---|
 | Agents (7) | `architect`, `planner` (tier deep); `engineer`, `reviewer`, `test` (tier standard); `scout`, `editor` (tier fast) |
-| Commands (9) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea), `/ask-can-close` (can this session be closed without losing anything?), `/pipeline-run` (run a compiled pipeline step by step), `/sessions` (launch, follow and close plan sessions from an orchestrator session), `/handover` (hand the orchestrator role over to the next session), `/overview` (show the state of the orchestrator on one page: its context size, its sessions, worktrees, plans and sessions to close) |
+| Commands (10) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea), `/ask-can-close` (can this session be closed without losing anything?), `/pipeline-run` (run a compiled pipeline step by step), `/sessions` (launch, follow and close plan sessions from an orchestrator session), `/handover` (hand the orchestrator role over to the next session), `/overview` (show the state of the orchestrator on one page: its context size, its sessions, worktrees, plans and sessions to close), `/manager` (what needs attention across the repositories of a configured scope: worktrees, branches, open changes, live sessions; read only, it proposes and acts after your agreement) |
 | Guardrails (5) | explicit delegation cap, explicit git target, Node hook bodies, zero drift, sub-agent budget |
 | Hooks (9) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard`; the session registry hooks `session-start`, `session-end`, `artifacts-detect` (see Session registry); `report-detect`, which records the reports a launched session sends to the orchestrator (see Running an orchestrator session) |
 | Pipeline (1) | `plan-pipeline` (`setup/pipeline/plan-pipeline.toml`): capture an idea, triage it, write a plan if it is ripe (see Pipelines) |
-| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry and drives orchestrated sessions (`launch`, `status`, `orchestrator`, `verdict`, `close`, `close-and-clean`), with its pure core and harness adapter under `scripts/lib/` (see Session registry and Running an orchestrator session); `scripts/forge-watch.mjs`: the forge watcher; `scripts/monitor.mjs`: the monitor that wakes the orchestrator; `scripts/overview.mjs`: the one-page state behind `/overview`; `scripts/task-cost.mjs`: what one session cost, with its price table `scripts/task-cost-prices.json` (these four are described in Economical orchestrator). No dependency. |
-| Docs | `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic; `docs/session-registry.md`: the format of the session registry; `docs/workspace-guard.md`: the rules, configuration and limits of the workspace guard |
+| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry and drives orchestrated sessions (`launch`, `status`, `orchestrator`, `verdict`, `close`, `close-and-clean`), with its pure core and harness adapter under `scripts/lib/` (see Session registry and Running an orchestrator session); `scripts/forge-watch.mjs`: the forge watcher; `scripts/monitor.mjs`: the monitor that wakes the orchestrator; `scripts/overview.mjs`: the one-page state behind `/overview`; `scripts/manager.mjs`: the read-only fleet manager behind `/manager` (see Fleet manager); `scripts/task-cost.mjs`: what one session cost, with its price table `scripts/task-cost-prices.json` (these four are described in Economical orchestrator). No dependency. |
+| Docs | `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic; `docs/session-registry.md`: the format of the session registry; `docs/workspace-guard.md`: the rules, configuration and limits of the workspace guard; `docs/manager.md`: the configuration, report and findings of the fleet manager |
 | Model policy | `setup/model-policy.toml`: the only file that names real models |
 
 ## Requirements
@@ -85,6 +85,8 @@ scripts/sessions.mjs   session registry reader and orchestrated sessions tool
 scripts/forge-watch.mjs forge watcher (serve, subscribe, wait, list, remove)
 scripts/monitor.mjs    background monitor that wakes the orchestrator
 scripts/overview.mjs   one-page state of the orchestrator (/overview)
+scripts/manager.mjs    read-only fleet manager (/manager); its cores are manager-core.mjs and
+                       manager-collect.mjs under scripts/lib/
 scripts/task-cost.mjs  cost of one session; scripts/task-cost-prices.json is its price table
 scripts/lib/           the cores of these tools (sessions, forge watcher, monitor, overview, task
                        cost), the state folder (state-dir.mjs), forge adapters (forge/) and harness
@@ -95,6 +97,7 @@ docs/session-registry.md
                        session registry format
 docs/workspace-guard.md
                        workspace guard rules, configuration and limits
+docs/manager.md        fleet manager configuration, report and findings
 .claude/  .opencode/  .pi/  pipelines/  AGENTS.md  CLAUDE.md  .gitattributes
                        generated outputs: never edit by hand, regenerate with `npm exec --no -- magcc build`
 ```
@@ -114,14 +117,14 @@ Taken from the `WARN` lines printed by `npm exec --no -- magcc build` on this se
 | Report events (`report-detect`) | yes | no | no | `targets = ["claude-code"]`: the hook recognises a message to another session by the shape of the tool input, which is specific to that target. No WARN: the loss comes from the descriptor. |
 | Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
 | Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
-| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions` and `handover`; pi "carries tier/effort with no equivalent in a prompt template". |
-| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `overview`, `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover` (a pi command is a plain prompt template). |
-| Tool pre-approval on `/idea` (read and write) and `/overview` (shell) | yes | no | no | opencode and pi warn that they cannot express these capabilities, for both commands. `/ask-can-close`, `/sessions` and `/handover` use the harness's normal permission flow. |
+| Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover` and `manager`; pi "carries tier/effort with no equivalent in a prompt template" (for `manager`: "tier/effort/capabilities"). |
+| Model tier on commands | yes | yes | no | WARN on pi for `idea`, `overview`, `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover`, `manager` (a pi command is a plain prompt template). |
+| Tool pre-approval on `/idea` (read and write), `/overview` (shell) and `/manager` (shell) | yes | no | no | opencode and pi warn that they cannot express these capabilities, for each of the three commands. `/ask-can-close`, `/sessions` and `/handover` use the harness's normal permission flow. |
 | Tier `deep` as a distinct model | yes | no | no | WARN: `deep` unavailable for `github-copilot` (opencode, three entities) and for `deepseek` (pi, `architect` and `planner`): both fall back to `standard`. |
 | Default value of the `mode` argument of `/plan-run`, `/epic-run` and `/pipeline-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice for each of the three commands. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
 | Read-only tool allowlist on `reviewer` and `scout` (read, search, shell) | yes | partial | yes | No write or edit tools; the shell is kept for observation, so read-only is not absolute. Claude Code emits `tools: Read, Grep, Glob, Bash` and pi `tools: read, grep, find, bash`. opencode emits `permission: write: deny, edit: deny` but WARN: opencode "cannot express capabilities" for `reviewer` and `scout`, so the rest of the allowlist is not enforced there. |
 
-What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the nine commands,
+What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the ten commands,
 and the five guardrails (loaded through `CLAUDE.md`, `AGENTS.md` and `.pi/APPEND_SYSTEM.md`).
 
 What the table means in practice:
@@ -330,6 +333,7 @@ must be a `.agent.md` file inside its worktree.
 | `monitor` | yes | verdicts, no session lines (`--harness none`); `CONTEXT` only if a Claude Code transcript of the orchestrator is readable | same as opencode |
 | `overview`, `task-cost` (they read Claude Code transcripts) | yes | no | no |
 | `/sessions`, `/overview`, `/handover`, `/ask-can-close` | yes | commands only, launch and close need Claude Code | commands only, launch and close need Claude Code |
+| `manager` (it reads git, a forge and the registry of sessions, not a transcript) | yes | yes | yes (registry entries without artifacts show fewer conflicts) |
 
 The forge adapters of `close` and `close-and-clean` (`gh`, `glab`, and `none` for a local remote) and
 those of the forge watcher (`gh` and `glab`; `none` is refused there) are tested with fake binaries,
@@ -415,6 +419,27 @@ wait for hours for an answer nobody needed to give. The **exceptions** are the s
 publication, spending, secrets, a breaking change, a hook or a guardrail that is active, anything
 outside the scope. A question to the human is asked **in plain text, with the recommended answer
 first**, as `/plan-run` and `/epic-run` do.
+
+## Fleet manager
+
+`/manager` answers one question: across the repositories you care about, what needs attention? It runs
+`scripts/manager.mjs`, which reads the repositories listed in `.orchestrator/manager.json` (git, and
+the forge with `--forge`) and the registry of sessions, and prints a report with 14 kinds of findings in
+two roles: hygiene (worktrees that can be removed or must be checked, branches never pushed or ahead,
+uncommitted work, open changes, failed pipelines, stale sessions) and conflicts (two live sessions on
+the same plan or branch, a checkout off its default branch).
+
+```sh
+node scripts/manager.mjs --json      # the report as JSON (schemaVersion 1)
+node scripts/manager.mjs --forge     # also ask the forge of each repository (GET requests only)
+```
+
+It is read only: no file, no branch, no worktree is written, and a worktree is proposed for removal only
+when its idleness, its merge on the forge, the absence of an open change and of any protection, and the
+readability of the protections are all proved. The scope is explicit (`include`), `exclude` always
+wins, and what is outside is only counted, never named. Without a configuration, the scope is the
+current repository alone. The configuration, the report, the findings and the exit codes are in
+[docs/manager.md](docs/manager.md).
 
 ## Pipelines
 
