@@ -1,0 +1,9 @@
+id          = "tab-state-working"
+description = "Marks the current tmux window as working when a prompt is submitted."
+event       = "prompt-submit"
+match       = []
+impl        = "impl/tab-state-working.mjs"
+contract    = "block-on-exit-2"
+# Only this target has a verified prompt-submit hook running in the submitting
+# pane's environment. The body uses no payload and always exits normally.
+targets     = ["claude-code"]

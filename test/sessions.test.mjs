@@ -762,7 +762,8 @@ describe('list (command line): alive, as told by the harness', () => {
   it('with a harness that has no adapter, runs nothing either and still lists the registry', () => {
     const folder = join(scratch, 'registry-other');
     putEntry(folder, 'sess-x', { sessionId: SID, pid: process['pid'], cwd: '/work/x', startedAt: new Date().toISOString(), status: 'open' });
-    const r = cli(['list', '--harness', 'opencode', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
+    // R2: opencode now has an adapter, so this case uses pi, which still has none.
+    const r = cli(['list', '--harness', 'pi', '--dir', folder], { env: { MAGCC_SESSIONS_HARNESS_BIN: harnessAnswering(agentsText()) } });
     assert.equal(r.code, 0);
     assert.equal(r.out, `alive ${SID} /work/x\n`);
     assert.equal(existsSync(harnessCalls), false);

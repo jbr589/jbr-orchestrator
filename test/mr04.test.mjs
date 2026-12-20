@@ -11,10 +11,11 @@ test('SY-04: session commands use the normal shell permission flow', () => {
   }
 });
 
-test('SY-12: the emitted plan gate is wired to all four editing tools', () => {
+test('SY-12: the emitted plan gate is wired to the supported editing tools', () => {
   const { hooks } = JSON.parse(read('.claude/settings.json'));
   const gate = hooks.PreToolUse.find(({ hooks }) => hooks.some(({ command }) => command.includes('plan-gate.mjs')));
-  assert.deepEqual(gate.matcher.split('|').sort(), ['Edit', 'MultiEdit', 'NotebookEdit', 'Write']);
+  // R2: magcc 0.4.1 closed matcher vocabulary no longer emits MultiEdit/NotebookEdit; the plan-gate stays a non-blocking reminder
+  assert.equal(gate.matcher, 'Edit|Write');
 });
 
 test('SY-25: documentation and pipeline prompts only use the pinned local compiler', () => {

@@ -31,11 +31,10 @@ unknown; a later commit or push in the same call is then refused, because R6 can
 
 ## Configuration
 
-The guard runs without any configuration: the messages are neutral, R3 is off, and every other
-rule stays armed. There is no built-in value for a host, a group or a folder.
+The public guard runs without any configuration: the messages are neutral, R3 is off, and
+the other shell rules stay armed. There is no built-in value for a host, a group or a folder.
 
-To tune the messages and arm R3, write a JSON file with these closed keys (all optional, all
-strings):
+To tune the guard, write a JSON file with these closed keys (all optional):
 
 | Key | Use |
 |---|---|
@@ -43,6 +42,7 @@ strings):
 | `forgeGroup` | group or namespace on that forge, same use |
 | `sharedCheckout` | one line of text naming your shared checkout in the R1 message |
 | `worktreeRoot` | folder under your home that holds the worktrees; setting it arms R3 |
+| `blockEnterWorktree` | Boolean, defaults to `false`; `true` blocks the built-in worktree tool and directs the caller to `git worktree add` |
 
 Example:
 
@@ -77,6 +77,8 @@ The hook exits with code 2 (the command is refused) when:
 - a commit or push needs the current branch and the branch cannot be determined.
 
 The error message never repeats a value read from the configuration file.
+A setup can [require the default file](configuration.md#requiring-workspace-guard-configuration)
+by overriding the entry point.
 
 ## Limits
 
@@ -103,8 +105,8 @@ Nothing below is silently let through by design; these are the forms the guard c
   checked by R3.
 - **Branch state**: after a checkout of a branch that exists only on the remote, the hook does not
   follow the branch git creates.
-- **`EnterWorktree`** (a Claude Code tool that creates a worktree) has no rule here: the hook
-  matches the shell tool only, so that tool never reaches the guard.
+- **`EnterWorktree`** is allowed unless `blockEnterWorktree` is `true`. If allowed, the guard
+  has no path to check against `worktreeRoot`.
 - **The hook does not guard itself**: editing the hook, its configuration or the harness settings
   is not a shell command it inspects.
 
@@ -118,3 +120,5 @@ The hook body exports a pure function for tests and reuse:
   `undefined`.
 - `parseGuardConfig(text)` returns `{ ok: true, config }` or `{ ok: false, error }`.
 - `resolveConfigPath(env, home)` returns `{ path, explicit }`.
+- `runGuard({ requireConfig })` in the shared hook library reads stdin and returns the exit
+  code. The public entry point passes `false`.

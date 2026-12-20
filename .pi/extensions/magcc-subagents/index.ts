@@ -65,10 +65,12 @@ function parseAgentMd(content: string): AgentDef | null {
     }
     fields[kv[1]] = value;
   }
-  if (!fields.name || !fields.description) return null;
+  const { name, description } = fields;
+  if (!name || !description) return null;
+  const { tools } = fields;
   return {
-    name: fields.name,
-    tools: fields.tools ? fields.tools.split(",").map((t) => t.trim()).filter(Boolean) : undefined,
+    name,
+    tools: tools ? tools.split(",").map((t) => t.trim()).filter(Boolean) : undefined,
     model: fields.model || undefined,
     thinking: fields.thinking || undefined,
     systemPrompt: stripGeneratedHeader(rawBody),
@@ -86,11 +88,12 @@ function discoverAgents(cwd: string): AgentDef[] {
   }
   const agents: AgentDef[] = [];
   for (const entry of entries) {
-    if (!entry.name.endsWith(".md")) continue;
+    const { name } = entry;
+    if (!name.endsWith(".md")) continue;
     if (!entry.isFile() && !entry.isSymbolicLink()) continue;
     let content: string;
     try {
-      content = fs.readFileSync(path.join(dir, entry.name), "utf-8");
+      content = fs.readFileSync(path.join(dir, name), "utf-8");
     } catch {
       continue;
     }
@@ -100,13 +103,20 @@ function discoverAgents(cwd: string): AgentDef[] {
   return agents;
 }
 
-function buildArgs(agent: AgentDef, task: string): string[] {
+// The task is NEVER pushed into argv: it travels on the child's stdin (see runPi). As a last
+// argument, pi would read it as an option (`--tools=write,bash` widens the child's tool list, `-x`
+// is rejected) or as a file to attach (an `@...` task), and the `--` separator does not help:
+// pi does not recognise it (installed version 0.84.2, `dist/cli/args.js`: the `--` is swallowed
+// as an unknown flag and the message is lost). pi applies `trim()` to what it reads on stdin, so
+// leading and trailing blanks of the task are dropped; an empty or blank task is refused by the
+// caller BEFORE any spawn (pi would reduce it to `undefined`).
+function buildArgs(agent: AgentDef): string[] {
   const args = ["-p", "--no-session"];
   if (agent.model) args.push("--provider", PROVIDER, "--model", agent.model);
   if (agent.thinking) args.push("--thinking", agent.thinking);
-  if (agent.tools && agent.tools.length > 0) args.push("--tools", agent.tools.join(","));
+  const { tools } = agent;
+  if (tools && tools.length > 0) args.push("--tools", tools.join(","));
   if (agent.systemPrompt) args.push("--append-system-prompt", agent.systemPrompt);
-  args.push(task);
   return args;
 }
 
@@ -155,15 +165,16 @@ function killDescendants(rootPid: number, signal: NodeJS.Signals): number {
     // naively splitting the line on spaces.
     const childrenOf = new Map<number, number[]>();
     for (const entry of entries) {
-      if (!entry.isDirectory() || !/^[0-9]+$/.test(entry.name)) continue;
+      const { name } = entry;
+      if (!entry.isDirectory() || !/^[0-9]+$/.test(name)) continue;
       try {
-        const stat = fs.readFileSync(path.join("/proc", entry.name, "stat"), "utf-8");
+        const stat = fs.readFileSync(path.join("/proc", name, "stat"), "utf-8");
         const afterComm = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
         const ppid = Number(afterComm[1]); // [state, ppid, pgrp, session, ...] after comm
         if (!Number.isFinite(ppid)) continue;
         const list = childrenOf.get(ppid);
-        if (list) list.push(Number(entry.name));
-        else childrenOf.set(ppid, [Number(entry.name)]);
+        if (list) list.push(Number(name));
+        else childrenOf.set(ppid, [Number(name)]);
       } catch {
         // process vanished between readdir and read (normal race) — ignored.
       }
@@ -206,6 +217,7 @@ function killDescendants(rootPid: number, signal: NodeJS.Signals): number {
  * reach of `killGroup` (see `killDescendants`). */
 function runPi(
   args: string[],
+  task: string,
   cwd: string,
   signal: AbortSignal | undefined,
   timeoutMs: number,
@@ -214,9 +226,15 @@ function runPi(
     const proc = spawn("pi", args, {
       cwd,
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     });
+    // The task goes to stdin, written then closed (pi reads stdin to EOF). A pi that exits
+    // without reading it raises EPIPE on the stdin socket: absorbed here (an unhandled 'error'
+    // event would crash the host pi process) — the result follows pi's exit code, as for
+    // every other failure of the child.
+    proc.stdin.on("error", () => {});
+    proc.stdin.end(task);
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -237,8 +255,9 @@ function runPi(
       // confirmed by an end-to-end test with a grandchild in a separate session). Sweeping /proc FIRST,
       // while the parent link is still intact, is therefore required for the
       // "no survivor" guarantee — not a matter of taste.
-      killDescendants(proc.pid!, "SIGKILL");
-      if (!killGroup(proc.pid!, "SIGKILL")) proc.kill("SIGKILL");
+      const { pid } = proc;
+      killDescendants(pid!, "SIGKILL");
+      if (!killGroup(pid!, "SIGKILL")) proc.kill("SIGKILL");
       reject(
         new Error(
           `subagent: timeout after ${Math.round(timeoutMs / 1000)}s (${timeoutMs}ms) — "pi" process killed (cwd=${cwd}).`,
@@ -270,8 +289,9 @@ function runPi(
         if (settled) return;
         // ORDER: killDescendants BEFORE killGroup — see runPi above (same reparenting
         // race).
-        killDescendants(proc.pid!, "SIGTERM");
-        if (!killGroup(proc.pid!, "SIGTERM")) proc.kill("SIGTERM");
+        const { pid } = proc;
+        killDescendants(pid!, "SIGTERM");
+        if (!killGroup(pid!, "SIGTERM")) proc.kill("SIGTERM");
       };
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
@@ -294,13 +314,16 @@ export default function (pi: ExtensionAPI) {
     parameters: SubagentParams,
     async execute(_toolCallId, params, signal, _onUpdate, ctx: ExtensionContext): Promise<AgentToolResult<unknown>> {
       const agents = discoverAgents(ctx.cwd);
-      const agent = agents.find((a) => a.name === params.agent);
+      const agent = agents.find(({ name }) => name === params.agent);
       if (!agent) {
-        const available = agents.map((a) => a.name).join(", ") || "none";
+        const available = agents.map(({ name }) => name).join(", ") || "none";
         throw new Error(`subagent: unknown agent "${params.agent}". Available: ${available}.`);
       }
+      if (params.task.trim() === "") {
+        throw new Error(`subagent: empty task for agent "${params.agent}" — pass a non-blank task.`);
+      }
       const { timeoutMs, source } = resolveTimeoutMs();
-      const { stdout, stderr, exitCode } = await runPi(buildArgs(agent, params.task), ctx.cwd, signal, timeoutMs);
+      const { stdout, stderr, exitCode } = await runPi(buildArgs(agent), params.task, ctx.cwd, signal, timeoutMs);
       if (exitCode !== 0) {
         throw new Error(
           `subagent: agent "${params.agent}" exited with code ${exitCode}. ${stderr.trim() || stdout.trim() || "(no output)"}`,

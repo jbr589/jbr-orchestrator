@@ -616,8 +616,14 @@ describe('launch: what it refuses', () => {
     }
   });
 
-  it('refuses a tier outside fast, standard and deep', () => {
-    for (const tier of ['apex', 'inherit', 'FAST', 'bogus']) refused(run(launchArgs({ tier })), 'invalid-tier', tier);
+  it('refuses unknown tiers and apex without a policy entry', () => {
+    for (const tier of ['inherit', 'FAST', 'bogus']) refused(run(launchArgs({ tier })), 'invalid-tier', tier);
+    // R2 admits apex only when the selected policy defines it.
+    const apex = run(launchArgs({ tier: 'apex' }));
+    assert.equal(apex.code, 1);
+    assert.equal(apex.out, '');
+    assert.deepEqual(callsTo('--bg'), []);
+    assert.equal(existsSync(registry), false);
   });
 
   it('refuses a directory that is outside every worktree of the repository, missing, or reached through a link', () => {
@@ -634,19 +640,26 @@ describe('launch: what it refuses', () => {
     refused(run(launchArgs({}, ['--add-dir', join(c.wt, 'docs'), '--add-dir', outside])), 'add-dir-refused', 'one bad directory refuses them all');
   });
 
-  it('says there is no adapter for a harness other than claude-code, and runs nothing', () => {
-    for (const harness of ['opencode', 'pi', 'nonsense']) {
+  it('says there is no adapter for a harness other than claude-code and opencode, and runs nothing', () => {
+    // R2: opencode now has an adapter; pi and nonsense keep the refusal.
+    for (const harness of ['pi', 'nonsense']) {
       const r = run(launchArgs({}, ['--harness', harness]));
       assert.equal(r.code, 1, harness);
       assert.equal(r.out, '', harness);
       assert.ok(r.err.includes('no adapter'), `${harness}: ${r.err}`);
       assert.match(r.err, /^Refused \(no-adapter\): /m);
     }
-    const confirmed = run(launchArgs({}, ['--harness', 'opencode', '--confirm']));
+    const confirmed = run(launchArgs({}, ['--harness', 'pi', '--confirm']));
     assert.equal(confirmed.code, 1);
     assert.ok(confirmed.err.includes('no adapter'));
     assert.deepEqual(harnessCalls(), [], 'the harness was never run');
     assert.equal(existsSync(registry), false);
+  });
+
+  it('does not refuse the opencode harness for lack of an adapter', () => {
+    // R2: opencode is in the closed registry. What else launch does for it without configuration is not asserted here.
+    const r = run(launchArgs({}, ['--harness', 'opencode']));
+    assert.doesNotMatch(r.err, /no-adapter|no adapter/);
   });
 
   it('exits 1 on --confirm when no address of the orchestrator was set, and launches nothing', () => {
@@ -820,6 +833,21 @@ describe('status', () => {
     writeFileSync(join(registry, `${SID_A}.json`), JSON.stringify({ sessionId: SID_A, pid: 344535, cwd: '/work/alpha', status: 'open', artifacts: ARTIFACTS }));
     writeFileSync(join(harnessDir, 'agents.json'), fixtureText('agents-working.json'));
   }
+
+  it('reads adr and board artifacts without warning', () => {
+    seed();
+    const artifacts = [
+      { type: 'adr', ref: 'docs/ADR-test.md', at: ALPHA_TS },
+      { type: 'board', ref: 'docs/test-board.md', at: ALPHA_TS },
+    ];
+    writeFileSync(join(registry, `${SID_A}.json`), JSON.stringify({
+      sessionId: SID_A, cwd: '/work/alpha', status: 'open', artifacts,
+    }));
+    const r = run(['list', '--json']);
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(JSON.parse(r.out).sessions.find((session) => session.sessionId === SID_A)?.artifacts, artifacts, 'the public reader keeps both artifact types');
+    assert.doesNotMatch(r.err, /warn(?:ing)?/i);
+  });
 
   it('prints the address of the orchestrator, then one line per session; sessions not launched by the tool are marked unmanaged', () => {
     seed();

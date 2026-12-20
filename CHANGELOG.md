@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+## [0.8.0] - 2026-12-20
+
+- `sessions` can launch OpenCode turns in the background or alongside an interactive tmux window.
+  The new `open`, `view`, `resume`, and `attach` verbs use the configured tmux server and session;
+  Claude Code `close` sends `/exit` to a verified tmux pane.
+- `sessions.json` configures the runner, harness executables and denied tools, OpenCode event titles,
+  the model policy overlay, settings and worktree roots, tmux environment and style, terminal opener,
+  and prompt suffix. The registry records window identities and the OpenCode supervisor records client exits.
+- Tmux windows no longer receive the prompt or the environment values through the tmux argv: a
+  per-window launch file (mode `0600`, under `<state>/tmux-launch/`) is read and deleted by the pane,
+  so a long brief or `PATH` no longer exceeds the 8,192-byte limit and nothing shows in `ps`. An
+  unwritable file refuses with `launch-file-unwritable`.
+- The tab-state hooks use magcc's portable prompt-submit and stop events. The plan gate remains a
+  non-blocking reminder after removal of the two raw matchers.
+- The build uses magcc 0.4.1 for the `enter-worktree` hook selector. The Claude Code
+  settings retain the agent-budget and skill-detection hooks via their portable selectors.
+  The compiler emits `Edit` and `Write` for the plan gate; it no longer accepts raw
+  `MultiEdit` and `NotebookEdit` matchers.
+- The regenerated pi subagent extension sends task text on stdin, so leading task text is
+  handled as input, and rejects blank tasks. The generated pi session-start and session-end
+  wrappers now include the harness ID in both lifecycle payloads.
+
 ## [0.7.0] - 2026-12-17
 
 jbr-orchestrator 0.7.0 compiles with `@jbr589/magcc` 0.2.0.

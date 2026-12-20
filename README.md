@@ -325,19 +325,24 @@ must be a `.agent.md` file inside its worktree.
 
 | Piece | Claude Code | opencode | pi |
 |---|---|---|---|
-| `launch`, `close`, `close-and-clean` | yes | no (adapter to come) | no (adapter to come) |
-| `orchestrator --set` | yes | no | no |
+| `launch` | background or tmux | background or tmux (tested OpenCode version: `2.5.1`; requires a model policy entry) | no adapter |
+| `close`, `close-and-clean` | `close` in background or tmux; `close-and-clean` for background sessions | no | no |
+| tmux `open`, `view`, `resume`, `attach` | yes, with a configured server and session | yes, with the same configuration; interactive launch and resume use `testedVersions` | no adapter for resume |
+| `orchestrator --set` | yes | registered sessions only | no |
 | `list`, `verdict`, `orchestrator` (read) | yes | yes (no registry entries) | yes (entries without artifacts) |
 | `report-detect` (report events) | yes | no | no |
 | `forge-watch` | yes | yes (it talks to the forge, not to the harness) | yes (same) |
 | `monitor` | yes | verdicts, no session lines (`--harness none`); `CONTEXT` only if a Claude Code transcript of the orchestrator is readable | same as opencode |
 | `overview`, `task-cost` (they read Claude Code transcripts) | yes | no | no |
-| `/sessions`, `/overview`, `/handover`, `/ask-can-close` | yes | commands only, launch and close need Claude Code | commands only, launch and close need Claude Code |
+| `/sessions`, `/overview`, `/handover`, `/ask-can-close` | yes | command templates; use the sessions CLI for managed OpenCode launches | command templates |
 | `manager` (it reads git, a forge and the registry of sessions, not a transcript) | yes | yes | yes (registry entries without artifacts show fewer conflicts) |
 
 The forge adapters of `close` and `close-and-clean` (`gh`, `glab`, and `none` for a local remote) and
 those of the forge watcher (`gh` and `glab`; `none` is refused there) are tested with fake binaries,
 not against a live forge.
+
+See the [session registry](docs/session-registry.md#tmux-windows) for tmux verbs, terminal opening,
+and which target publishes working and done markers on its tabs.
 
 ## Economical orchestrator
 

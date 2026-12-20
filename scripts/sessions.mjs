@@ -2,7 +2,7 @@
 // a journal of them, reports their state and closes them behind guards that fail closed. One command, `close-and-clean`,
 // also removes the worktree and the local branch of a session that it closes.
 //
-//   node scripts/sessions.mjs launch --name N --plan P --worktree W --tier fast|standard|deep --prompt-file F
+//   node scripts/sessions.mjs launch --name N --plan P --worktree W --tier fast|standard|deep|apex --prompt-file F
 //                                    [--add-dir D]... [--permission-mode M] [--harness H] [--confirm] [--json]
 //   node scripts/sessions.mjs list [--json] [--harness H]
 //   node scripts/sessions.mjs orchestrator [--json]  |  orchestrator --set --name N
@@ -63,26 +63,30 @@
 // (a folder that stands for /proc) and MAGCC_SESSIONS_TEST_SELF_PID (the process that starts the chain of parents).
 
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
+import { isSafeExecutable, parseConfig, sessionsSchema } from './lib/config-core.mjs';
 import { readSession } from './lib/harness/claude-code-transcript.mjs';
 import { adapterFor } from './lib/harness/index.mjs';
+import { attachArgv, CAPTURE_LINES_MAX, createRunner, resumeSelection, sameWindow } from './lib/runner/tmux.mjs';
+import { runTerminal } from './lib/terminal/command.mjs';
 import {
-  PROMPT_MAX, STOP_WAIT_MS, addDirGuard, cleanGuard, closeBranches, closeCandidates, closeGuard, collectCommands, discoveryCommands,
+  LAUNCH_TIERS, PROMPT_MAX, STOP_WAIT_MS, addDirGuard, cleanGuard, closeBranches, closeCandidates, closeGuard, collectCommands, discoveryCommands,
   factsFromCollect, forgeFromRemote, hasProcessAncestor, isIntegrated, journalEvent, journalPath, judgeChanges, lastActiveStateTs, lastVerdict,
-  latestTimestamp, orchestratorAddress, parentPid, parseJournal, parseWorktreesPorcelain, permissionGuard, promptSuffix, readPolicy,
+  latestTimestamp, orchestratorAddress, parentPid, parseJournal, parsePolicyOverlay, parseWorktreesPorcelain, permissionGuard, promptSuffix, readPolicy,
   reasonAdvice, serializeLine, snapshot, stateChanges, validBranchName, validatePrompt,
 } from './lib/sessions-core.mjs';
 import { parsePrices, taskCost } from './lib/task-cost-core.mjs';
+import { APP_FOLDER, stateRoot } from './lib/state-dir.mjs';
 
 const STALE_MS = 24 * 60 * 60 * 1000;
 const STATUSES = ['open', 'ended'];
-const ARTIFACT_TYPES = ['idea', 'plan', 'mr', 'worktree', 'branch'];
-const LAUNCH_TIERS = ['fast', 'standard', 'deep'];
+const ARTIFACT_TYPES = ['idea', 'plan', 'mr', 'worktree', 'branch', 'adr', 'board'];
 const FORGES = ['gh', 'glab', 'none'];
 const DEFAULT_HARNESS = 'claude-code';
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -90,16 +94,21 @@ const TOOL_ROOT = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), 
 
 const USAGE = `usage: node scripts/sessions.mjs <command> [options]
 
-  launch --name N --plan P --worktree W --tier fast|standard|deep --prompt-file F
-         [--add-dir D]... [--permission-mode M] [--harness H] [--confirm] [--json]
+  launch --name N --plan P --worktree W --tier fast|standard|deep|apex --prompt-file F
+         [--add-dir D]... [--permission-mode M] [--harness H] [--harness-option O]... [--confirm] [--json]
   list [--json] [--harness H]
   orchestrator [--json]  |  orchestrator --set --name N
   verdict --name N --closable | --remaining
   status [--json]
+  open --name N --launcher F
+  view --name N [--lines N]
+  resume [--name N | --all] [--confirm] [--json]
+  attach
   close <name> [--session-id S] [--check] [--json] [--base B] [--forge gh|glab|none]
   close-and-clean <name> [--session-id S] [--confirm] [--json] [--base B] [--forge gh|glab|none]
 
 Every command takes --dir <folder> (else MAGCC_SESSIONS_DIR, else ~/.magcc/sessions).
+Every command takes --config <file> (else MAGCC_SESSIONS_CONFIG, else the user configuration).
 `;
 
 // ---------------------------------------------------------------------------------------------
@@ -109,6 +118,8 @@ function readEnvironment() {
   const { env, pid: ownPid } = process;
   const {
     MAGCC_SESSIONS_DIR: dir,
+    MAGCC_SESSIONS_CONFIG: configFile,
+    XDG_CONFIG_HOME: xdgConfigHome,
     MAGCC_SESSIONS_HARNESS_BIN: harnessBin,
     MAGCC_SESSIONS_SETTINGS: settings,
     MAGCC_SESSIONS_TEST: testFlag,
@@ -120,8 +131,12 @@ function readEnvironment() {
   // The three overrides of `close-and-clean` count in test mode only.
   const waitMs = Number(stopWait);
   const fakeSelf = Number(selfPid);
+  const home = homedir();
   return {
-    dir: dir || join(homedir(), '.magcc', 'sessions'),
+    dir: dir || join(home, '.magcc', 'sessions'),
+    home,
+    configFile,
+    configHome: xdgConfigHome && isAbsolute(xdgConfigHome) ? xdgConfigHome : join(home, '.config'),
     harnessBin: harnessBin || null,
     settings: settings || null,
     testMode,
@@ -178,6 +193,90 @@ class Refusal extends Error {
   }
 }
 
+class ConfigRefusal extends Error {
+  constructor(file, key, reason) {
+    super(display`config-refused: ${file}: ${key}: ${reason}`);
+  }
+}
+
+/** Resolve and validate the entire sessions file before running a command. */
+function loadSessionsConfig(ctx, flag) {
+  const explicit = flag ?? (ctx.configFile || undefined);
+  const file = explicit ?? join(ctx.configHome, APP_FOLDER, 'sessions.json');
+  const refuse = (key, reason) => new ConfigRefusal(file, key, reason);
+  const expand = (path) => path.startsWith('~/') ? join(ctx.home, path.slice(2)) : path;
+  const utf8 = (bytes) => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  let bytes;
+  try {
+    if (!statSync(file).isFile()) throw refuse('$', 'wrong-type');
+    bytes = readFileSync(file);
+  } catch (error) {
+    if (error instanceof ConfigRefusal) throw error;
+    if (error?.code === 'ENOENT' && explicit === undefined) return {};
+    throw refuse('$', 'missing-file');
+  }
+  let text;
+  try {
+    text = utf8(bytes);
+  } catch {
+    throw refuse('$', 'wrong-type');
+  }
+  const parsed = parseConfig(text, sessionsSchema);
+  if (!parsed.ok) throw refuse(parsed.error.path, parsed.error.reason);
+  const { config } = parsed;
+  const executable = (path, ...keyParts) => {
+    let stat;
+    try {
+      stat = lstatSync(path);
+    } catch {
+      // Missing and unreadable executables are refused by the same check.
+    }
+    if (!isSafeExecutable(stat, process.getuid?.())) throw refuse(keyParts.join('.'), 'unsafe-command');
+  };
+  for (const [id, options] of Object.entries(config.harnesses ?? {})) {
+    if (options.bin !== undefined) executable(options.bin, 'harnesses', id, 'bin');
+  }
+  const { open } = config.terminal ?? {};
+  if (open) executable(open[0], 'terminal', 'open[0]');
+  const statPath = (key) => {
+    const path = expand(config[key]);
+    try {
+      return { path, stat: statSync(path) };
+    } catch {
+      throw refuse(key, 'missing-file');
+    }
+  };
+  const readText = (key, maxBytes = Infinity) => {
+    const { path, stat } = statPath(key);
+    if (!stat.isFile()) throw refuse(key, 'wrong-type');
+    if (stat.size > maxBytes) throw refuse(key, 'out-of-range');
+    let data;
+    try {
+      data = readFileSync(path);
+    } catch {
+      throw refuse(key, 'missing-file');
+    }
+    if (data.length > maxBytes) throw refuse(key, 'out-of-range');
+    try {
+      return utf8(data);
+    } catch {
+      throw refuse(key, 'wrong-type');
+    }
+  };
+  let { settingsRoot } = config;
+  if (settingsRoot !== undefined) {
+    const { path, stat } = statPath('settingsRoot');
+    if (!stat.isDirectory()) throw refuse('settingsRoot', 'wrong-type');
+    settingsRoot = path;
+  }
+  const overlay = config.modelPolicyOverlay === undefined
+    ? undefined : parsePolicyOverlay(readText('modelPolicyOverlay'));
+  if (overlay === null) throw refuse('modelPolicyOverlay', 'wrong-type');
+  const extraPrompt = config.promptSuffixFile === undefined ? '' : readText('promptSuffixFile', 16 * 1024);
+  if (extraPrompt.includes('\0')) throw refuse('promptSuffixFile', 'wrong-type');
+  return { ...config, settingsRoot, overlay, extraPrompt };
+}
+
 /** Quoting of one argument for a shell: raw when safe, '...' otherwise, $'...' when it has a control character. */
 function quote(text) {
   if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text)) return text;
@@ -196,7 +295,8 @@ function quote(text) {
 
 /** The command with the binary of the harness replaced by the test override, when there is one. */
 function harnessArgv(ctx, argv) {
-  return ctx.harnessBin ? [ctx.harnessBin, ...argv.slice(1)] : argv;
+  const bin = ctx.harnessBin || ctx.config.harnesses?.[ctx.harnessId]?.bin;
+  return bin ? [bin, ...argv.slice(1)] : argv;
 }
 
 function execute(ctx, argv, { cwd, timeoutMs = 60_000, harness = false } = {}) {
@@ -418,9 +518,10 @@ function appendEvent(ctx, fields) {
  * What the harness lists: `{ readable, sessions }`. Without an adapter, or when the answer is not a JSON list,
  * it is unreadable (and nothing is then recorded from it). `quiet` keeps the warnings back (`list`).
  */
-function readLive(ctx, adapter, { quiet = false } = {}) {
+function readLive(ctx, adapter, { quiet = false, journal } = {}) {
   const unreadable = { readable: false, sessions: [] };
-  if (!adapter) return unreadable;
+  if (adapter?.parseEvents) return readOpenCodeActivity(ctx, adapter, { quiet, journal });
+  if (!adapter?.listArgv) return unreadable;
   const r = execute(ctx, adapter.listArgv(), { harness: true, timeoutMs: 30_000 });
   if (r.code !== 0) {
     if (!quiet) warn(`the session list of the harness cannot be read (exit ${r.code})`);
@@ -441,10 +542,42 @@ function readLive(ctx, adapter, { quiet = false } = {}) {
   return { readable: true, sessions };
 }
 
+/** A tmux runner whose per-window launch files live under the tool's state folder. */
+function makeRunner(ctx, config) {
+  return createRunner(config, { launchDir: join(stateRoot({ ...process.env, HOME: ctx.home }), 'tmux-launch') });
+}
+
+function openCodeJournal(ctx) {
+  return join(stateRoot({ ...process.env, HOME: ctx.home }), 'harness', 'opencode-events.jsonl');
+}
+
+function readOpenCodeActivity(ctx, adapter, { quiet, journal }) {
+  let text = '';
+  let readable = true;
+  try {
+    text = readFileSync(openCodeJournal(ctx), 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      readable = false;
+      if (!quiet) err('WARN: cannot read the OpenCode events journal\n');
+    }
+  }
+  const { entries, warnings } = adapter.parseEvents(text, { titles: ctx.config.harnesses?.[adapter.id]?.titles });
+  if (!quiet) for (const warning of warnings) err(`${warning}\n`);
+  const states = adapter.activityBySession(entries);
+  const launched = (journal ?? readJournal(ctx)).filter((line) => line.event === 'launched' && line.harness === adapter.id && line.sessionId);
+  const sessions = launched.map(({ name, sessionId, worktree }) => {
+    const alive = adapter.isAlive(sessionId, { procDir: ctx.procDir, bin: ctx.config.harnesses?.[adapter.id]?.bin });
+    const state = states.get(sessionId) ?? (alive === true ? 'working' : 'unknown');
+    return { name, sessionId, ref: sessionId, cwd: worktree, pid: null, state };
+  });
+  return { readable, sessions };
+}
+
 /** The snapshot of the journal, the hook entries and the live sessions; the state changes are recorded on demand. */
 function photograph(ctx, adapter, { record }) {
   const entries = readJournal(ctx);
-  const live = readLive(ctx, adapter);
+  const live = readLive(ctx, adapter, { journal: entries });
   const hookEntries = readHookEntries(ctx);
   const snap = snapshot(entries, hookEntries, live.sessions, { now: new Date() });
   if (live.readable && record) {
@@ -463,7 +596,7 @@ function requireAdapter(values) {
   const adapter = adapterOf(values);
   if (adapter) return adapter;
   const { harness } = values;
-  throw new Refusal('no-adapter', `there is no adapter for the harness "${harness}": only "${DEFAULT_HARNESS}" can be launched or closed`);
+  throw new Refusal('no-adapter', `there is no adapter for the harness "${harness}"`);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -504,7 +637,8 @@ function resolveWorktree(ctx, value) {
 
 /** The `permissions.defaultMode` of the CALLER (the settings of the tool, never those of the target worktree), or `null`. */
 function referenceMode(ctx, adapter) {
-  const files = ctx.settings ? ctx.settings.split(delimiter).filter(Boolean) : adapter.permissionFiles(TOOL_ROOT);
+  const files = ctx.settings ? ctx.settings.split(delimiter).filter(Boolean)
+    : adapter.permissionFiles?.(ctx.config.settingsRoot ?? TOOL_ROOT) ?? [];
   let mode = null;
   for (const file of files) {
     try {
@@ -554,7 +688,7 @@ function checkAddDirs(ctx, requested, repo) {
   return guard.dirs;
 }
 
-function resolveModel(adapter, tier) {
+function resolveModel(adapter, tier, overlay) {
   if (!LAUNCH_TIERS.includes(tier)) throw new Refusal('invalid-tier', `tier ${JSON.stringify(tier)} is not one of ${LAUNCH_TIERS.join('|')}`);
   let text = null;
   try {
@@ -562,22 +696,69 @@ function resolveModel(adapter, tier) {
   } catch {
     // Reported by readPolicy.
   }
-  const policy = readPolicy(text, { provider: adapter.provider, tier });
+  const policy = readPolicy(text, { provider: adapter.provider, tier, overlay });
   for (const line of policy.warnings) err(display`${line}\n`);
   if (!policy.ok) throw new Refusal('model-unresolved', policy.reason);
   return { model: policy.model, effort: policy.effort };
 }
 
-function cmdLaunch(ctx, values) {
+function requireTestedVersion(ctx, adapter) {
+  if (!adapter.testedVersions) return;
+  const version = execute(ctx, [adapter.id, '--version'], { harness: true, timeoutMs: 5000 });
+  const proved = version.out.trim().replace(/^opencode v/, '');
+  if (version.code !== 0 || !adapter.testedVersions.includes(proved)) {
+    throw new Refusal('untested-version', `tmux requires a tested ${adapter.id} version: ${adapter.testedVersions.join(', ')}`);
+  }
+}
+
+function createOpenCodeSession(ctx, adapter, { sessionId, name, worktree, deniedTools }) {
+  const argv = adapter.createSessionArgv({ sessionId, name, cwd: worktree, deniedTools });
+  const result = execute(ctx, argv, { cwd: worktree, harness: true, timeoutMs: 30_000 });
+  let created;
+  try { created = JSON.parse(result.out)?.data; } catch { /* Handled by the identity check below. */ }
+  const expected = JSON.parse(argv.at(-1)).permissions;
+  if (result.code !== 0 || created?.id !== sessionId || created.title !== name || created.location?.directory !== worktree
+    || !Array.isArray(created.permissions) || created.permissions.length !== expected.length
+    || !expected.every((rule, index) => {
+      const actual = created.permissions[index];
+      return actual?.action === rule.action && actual.resource === rule.resource && actual.effect === rule.effect;
+    })) {
+    throw new Refusal('session-create-failed', 'OpenCode did not confirm the requested session and permissions');
+  }
+}
+
+async function cmdLaunch(ctx, values) {
   const {
     name, plan, worktree: worktreeArg, tier, 'prompt-file': promptFile, 'add-dir': addDirsArg, 'permission-mode': modeArg, confirm, json,
+    'harness-option': harnessOptions = [],
   } = values;
   const missing = ['name', 'plan', 'worktree', 'tier', 'prompt-file'].filter((key) => !values[key]);
   if (missing.length > 0) throw new Usage(`launch: missing option(s): ${Array.from(missing, (key) => `--${key}`).join(', ')}`);
   if (!NAME_RE.test(name)) throw new Refusal('invalid-name', `a name is 1 to 64 characters of letters, digits, dot, dash and underscore, starting with a letter or a digit (${NAME_RE})`);
   const adapter = requireAdapter(values);
+  const tmux = ctx.config.runner === 'tmux' ? requireTmux(ctx) : null;
+  for (const option of harnessOptions) {
+    if (!adapter.harnessOptions.includes(option)) {
+      throw new Refusal('invalid-harness-option', `${adapter.id} does not support ${JSON.stringify(option)}`);
+    }
+  }
+  if (!adapter.permissionFiles && (modeArg !== undefined || addDirsArg?.length)) {
+    throw new Refusal('invalid-harness-option', `${adapter.id} does not support --permission-mode or --add-dir`);
+  }
 
   const { worktree, repo } = resolveWorktree(ctx, worktreeArg);
+  if (ctx.config.worktreeRoot !== undefined) {
+    const home = realOrRaw(ctx.home);
+    let root;
+    try {
+      root = realpathSync(join(home, ctx.config.worktreeRoot));
+    } catch {
+      throw new Refusal('invalid-worktree', 'configured worktreeRoot cannot be resolved');
+    }
+    if (!inside(root, home) || !inside(worktree, root)) {
+      throw new Refusal('invalid-worktree', '--worktree must be inside the configured worktreeRoot under the home directory');
+    }
+  }
 
   let planReal;
   try {
@@ -596,7 +777,9 @@ function cmdLaunch(ctx, values) {
     throw new Refusal('prompt-unreadable', `--prompt-file cannot be read (${promptFile})`);
   }
   if (text.trim() === '') throw new Refusal('prompt-empty', '--prompt-file is empty');
-  const prompt = `${text.trimEnd()}${promptSuffix({ toolPath: TOOL_ROOT, name })}`;
+  const extra = ctx.config.extraPrompt ? `\n${ctx.config.extraPrompt}` : '';
+  const suffix = adapter.promptSuffix ?? promptSuffix;
+  const prompt = `${text.trimEnd()}${suffix({ toolPath: TOOL_ROOT, name })}${extra}`;
   const promptCheck = validatePrompt(prompt);
   if (!promptCheck.ok) {
     throw new Refusal(promptCheck.reason, promptCheck.reason === 'prompt-invalid'
@@ -607,11 +790,17 @@ function cmdLaunch(ctx, values) {
   const addDirs = checkAddDirs(ctx, addDirsArg ?? [], repo);
   const mode = permissionGuard(modeArg, referenceMode(ctx, adapter));
   if (!mode.ok) throw new Refusal('permission-refused', mode.reason);
-  const { model, effort } = resolveModel(adapter, tier);
+  const { model, effort } = resolveModel(adapter, tier, ctx.config.overlay);
 
   let argv;
+  let sessionId;
   try {
-    argv = adapter.launchArgv({ name, model, effort, permissionMode: mode.mode, addDirs, prompt });
+    sessionId = adapter.sessionIdFromSlug ? adapter.sessionIdFromSlug(name) : undefined;
+    argv = adapter.launchArgv({
+      sessionId, name, model: sessionId && !model.includes('/') ? `${adapter.provider}/${model}` : model,
+      effort, permissionMode: mode.mode, addDirs, prompt, harnessOptions, interactive: tmux !== null,
+      deniedTools: ctx.config.harnesses?.[adapter.id]?.deniedTools,
+    });
   } catch (error) {
     throw new Refusal('invalid-launch', String(error['message']));
   }
@@ -625,10 +814,11 @@ function cmdLaunch(ctx, values) {
   }
 
   const entries = readJournal(ctx);
-  const live = readLive(ctx, adapter);
+  const live = readLive(ctx, adapter, { journal: entries });
   const known = snapshot(entries, [], live.sessions, { now: new Date() }).sessions;
   const taken = live.sessions.some((session) => session['name'] === name)
-    || known.some((session) => session['name'] === name && session['state'] !== 'closed' && !session['unmanaged']);
+    || known.some((session) => session['name'] === name && session['state'] !== 'closed' && !session['unmanaged'])
+    || (sessionId && entries.some((row) => row.event === 'launched' && row.sessionId === sessionId));
   if (taken) throw new Refusal('name-taken', `a session named "${name}" already exists`);
   if (confirm && !live.readable) throw new Refusal('harness-unreadable', 'cannot check that the name is free (the session list of the harness is unreadable)');
   if (!orchestratorAddress(entries)) {
@@ -639,6 +829,39 @@ function cmdLaunch(ctx, values) {
   if (!confirm) {
     if (json) printJson({ confirmed: false, ...summary, command });
     else out(display`${command}\n`);
+    return 0;
+  }
+
+  if (tmux || adapter.superviseTurn) {
+    const launched = { event: 'launched', harness: adapter.id, name, plan: planReal, repo, worktree, state: 'working' };
+    const runner = tmux && makeRunner(ctx, tmux);
+    runner?.prepareLaunch();
+    if (adapter.superviseTurn) {
+      Object.assign(launched, { ref: sessionId, sessionId });
+      if (tmux) requireTestedVersion(ctx, adapter);
+      const journal = openCodeJournal(ctx);
+      const deniedTools = ctx.config.harnesses?.[adapter.id]?.deniedTools ?? [];
+      createOpenCodeSession(ctx, adapter, { sessionId, name, worktree, deniedTools });
+      if (!appendEvent(ctx, launched)) return 1;
+      const child = adapter.superviseTurn({ argv: harnessArgv(ctx, argv), sessionId, cwd: worktree, journal, env: process.env });
+      await new Promise((resolve, reject) => {
+        child.once('spawn', resolve);
+        child.once('error', reject);
+      });
+      child.unref();
+      if (runner) {
+        const resume = harnessArgv(ctx, adapter.resumeArgv({ sessionId, cwd: worktree }));
+        openRecordedWindow(ctx, runner, { ...launched, argv: resume, identityEnv: adapter.sessionEnv(sessionId) });
+      }
+    } else {
+      sessionId = randomUUID();
+      const interactive = [...argv.slice(0, 1), '--session-id', sessionId, ...argv.slice(1)];
+      const { tmux: identity } = runner.openWindow({ name, cwd: worktree, argv: harnessArgv(ctx, interactive) });
+      Object.assign(launched, { ref: sessionId.slice(0, 8), sessionId });
+      if (!appendEvent(ctx, launched) || !appendEvent(ctx, { event: 'window', name, sessionId, tmux: identity })) return 1;
+    }
+    if (json) printJson({ confirmed: true, ...summary, ref: launched.ref, sessionId });
+    else out(display`Launched ${name} (${sessionId}). Follow it with "status --harness ${adapter.id}".\n`);
     return 0;
   }
 
@@ -658,6 +881,8 @@ function cmdLaunch(ctx, values) {
   if (!found) warn('the session was launched but the harness does not list it yet: recorded without a session id');
   const line = appendEvent(ctx, {
     event: 'launched',
+    // Implicit Claude Code launches retain the journal shape of existing background launches.
+    harness: values.harness === undefined ? undefined : adapter.id,
     name,
     ref: found?.['ref'] ?? ref ?? undefined,
     sessionId: found?.['sessionId'],
@@ -671,6 +896,139 @@ function cmdLaunch(ctx, values) {
   const shown = found?.['ref'] ?? ref;
   if (json) printJson({ confirmed: true, ...summary, ref: shown ?? null, sessionId: found?.['sessionId'] ?? null });
   else out(display`Launched ${name} (${shown ?? 'short id unknown'}). Follow it with "status"; close it with "close ${name}".\n`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// tmux windows and terminal attachment
+
+function requireTmux(ctx) {
+  for (const key of ['server', 'session']) {
+    if (!ctx.config.tmux?.[key]) throw new Refusal('config-missing', `config-missing: sessions.tmux.${key}`);
+  }
+  return ctx.config.tmux;
+}
+
+function lastWindow(entries, { name, sessionId }) {
+  return entries.findLast((line) => line.event === 'window' && line.name === name && line.sessionId === sessionId)?.tmux;
+}
+
+function registeredTarget(entries, name) {
+  if (!name) throw new Usage('--name is required');
+  const closed = new Set(entries.filter((line) => line.event === 'closed').map((line) => line.sessionId));
+  const matches = entries.filter((row) => row.event === 'launched' && row.name === name
+    && row.sessionId && !closed.has(row.sessionId));
+  if (matches.length !== 1) throw new Refusal('window-target', 'the name must identify exactly one open registered session with an id');
+  return matches[0];
+}
+
+function openRecordedWindow(ctx, runner, { name, sessionId, worktree, argv, identityEnv }) {
+  const { tmux } = runner.openWindow({ name, cwd: worktree, argv, identityEnv });
+  if (!appendEvent(ctx, { event: 'window', name, sessionId, tmux })) throw new Error('could not record the tmux window');
+  return tmux;
+}
+
+function cmdOpen(ctx, values) {
+  const config = requireTmux(ctx);
+  const { launcher, name, json } = values;
+  if (!launcher || !isAbsolute(launcher)) throw new Usage('open: --launcher must be an absolute executable path');
+  let stat;
+  try { stat = lstatSync(launcher); } catch { /* An unreadable launcher fails the same check. */ }
+  if (!isSafeExecutable(stat, process.getuid?.())) throw new Refusal('unsafe-command', 'open: unsafe --launcher executable');
+  const entries = readJournal(ctx);
+  const target = registeredTarget(entries, name);
+  const runner = makeRunner(ctx, config);
+  const previous = lastWindow(entries, target);
+  if (previous?.socket === runner.server) {
+    const snapshot = runner.snapshot();
+    if (snapshot === null) throw new Refusal('window-unverified', 'could not verify the previous tmux window');
+    if (snapshot && snapshot.server_pid === previous.server_pid && snapshot.server_started === previous.server_started
+      && snapshot.windows.has(previous.window_id)) throw new Refusal('window-already-open', 'the recorded window is still open');
+  }
+  const tmux = openRecordedWindow(ctx, runner, { ...target, argv: [launcher] });
+  if (json) printJson({ name, sessionId: target.sessionId, tmux });
+  else out(display`Opened ${name} (${tmux.window_id}).\n`);
+  return 0;
+}
+
+function cmdView(ctx, { name, lines: lineArg = '40' }) {
+  const config = requireTmux(ctx);
+  const lines = Number(lineArg);
+  if (!/^[1-9]\d*$/.test(lineArg) || !Number.isInteger(lines) || lines > CAPTURE_LINES_MAX) {
+    throw new Refusal('invalid-lines', `--lines must be between 1 and ${CAPTURE_LINES_MAX}`);
+  }
+  const entries = readJournal(ctx);
+  const target = registeredTarget(entries, name);
+  const identity = lastWindow(entries, target);
+  const runner = makeRunner(ctx, config);
+  if (!identity || identity.socket !== runner.server || !sameWindow(identity, runner.pane(identity.pane_id)?.tmux)) {
+    throw new Refusal('window-unverified', 'could not verify the recorded tmux pane');
+  }
+  const view = runner.capture(identity, { lines });
+  if (view.code !== 0 || !sameWindow(identity, runner.pane(identity.pane_id)?.tmux)) {
+    throw new Refusal('capture-failed', 'could not capture the recorded tmux pane');
+  }
+  const tail = view.out.replace(/\r?\n$/, '').split(/\r?\n/).slice(-lines).join('\n');
+  if (tail || view.out) out(`${tail}\n`);
+  return 0;
+}
+
+function cmdResume(ctx, { name, all, confirm, json }) {
+  const config = requireTmux(ctx);
+  if (name === '' || (name && all) || (confirm && !name && !all)) {
+    throw new Usage('resume takes --name or --all; one is required with --confirm');
+  }
+  if (confirm && ctx.overrideActive && !ctx.testMode) throw new Refusal('test-override', 'test overrides require test mode');
+  const runner = makeRunner(ctx, config);
+  const entries = readJournal(ctx);
+  const server = runner.snapshot();
+  if (server === null) throw new Refusal('window-unverified', 'could not read tmux server identity');
+  let claude;
+  const selection = resumeSelection(name ? entries.filter((line) => line.name === name) : entries, {
+    socket: runner.server, snapshot: server, now: new Date(),
+    worktreeExists(path) {
+      try { return statSync(path).isDirectory(); } catch { return false; }
+    },
+    isAlive({ sessionId, harness }) {
+      const adapter = adapterFor(harness);
+      if (adapter?.isAlive) return adapter.isAlive(sessionId, { procDir: ctx.procDir, bin: ctx.config.harnesses?.[harness]?.bin });
+      if (!adapter) return null;
+      claude ??= readLive({ ...ctx, harnessId: harness }, adapter, { quiet: true });
+      if (!claude.readable) return null;
+      return claude.sessions.some((session) => session.sessionId === sessionId && session.pid !== null);
+    },
+  });
+  if (confirm) {
+    for (const entry of selection.candidates) {
+      const adapter = adapterFor(entry.harness);
+      const target = { ...ctx, harnessId: entry.harness };
+      requireTestedVersion(target, adapter);
+      const argv = harnessArgv(target, adapter.resumeArgv({ ...entry, cwd: entry.worktree }));
+      entry.tmux = openRecordedWindow(ctx, runner, { ...entry, argv, identityEnv: adapter.sessionEnv?.(entry.sessionId) });
+    }
+  }
+  if (json) printJson({ confirmed: Boolean(confirm), ...selection });
+  else {
+    for (const entry of selection.candidates) out(display`${confirm ? 'Resumed' : 'Can resume'} ${entry.name} (${entry.sessionId}).\n`);
+    for (const entry of selection.excluded) out(display`Skipped ${entry.name}: ${entry.reason}.\n`);
+    if (!selection.candidates.length && !selection.excluded.length) out('(no recorded window)\n');
+  }
+  return 0;
+}
+
+function cmdAttach(ctx) {
+  const config = requireTmux(ctx);
+  const attach = attachArgv(config);
+  const opener = ctx.config.terminal?.open;
+  if (!opener) {
+    out(`${attach.map(quote).join(' ')}\n`);
+    throw new Refusal('no-terminal', 'configure an opener in the terminal section of sessions.json');
+  }
+  const result = runTerminal(opener, { attach, title: config.session });
+  if (result.status !== 0) {
+    if (result.error?.code === 'ETIMEDOUT') throw new Refusal('terminal-failed', 'the terminal opener timed out');
+    throw new Refusal('terminal-failed', `the terminal opener exited with ${result.status ?? 'no status'}`);
+  }
   return 0;
 }
 
@@ -773,6 +1131,7 @@ function cmdClose(ctx, values, positionals) {
   const [name] = positionals;
   if (forgeFlag !== undefined && !FORGES.includes(forgeFlag)) throw new Usage(`close: --forge is one of ${FORGES.join('|')}`);
   const adapter = requireAdapter(values);
+  if (ctx.config.runner === 'tmux') requireTmux(ctx);
   if (!check && ctx.overrideActive && !ctx.testMode) {
     err('Refused: a test override is set (MAGCC_SESSIONS_HARNESS_BIN or MAGCC_SESSIONS_SETTINGS) and MAGCC_SESSIONS_TEST=1 is not: nothing was stopped or written.\n');
     return 1;
@@ -877,21 +1236,69 @@ function cmdClose(ctx, values, positionals) {
     return 0;
   }
 
-  let stop;
-  try {
-    stop = adapter.stopArgv(session['ref']);
-  } catch {
-    return refuse(['facts-unreadable'], session);
+  const identity = lastWindow(entries, session);
+  if (identity) {
+    const runner = makeRunner(ctx, requireTmux(ctx));
+    if (!exitTmuxSession(ctx, adapter, session, runner, identity)) return refuse(['stop-failed'], session);
+  } else {
+    let stop;
+    try {
+      stop = adapter.stopArgv(session['ref']);
+    } catch {
+      return refuse(['facts-unreadable'], session);
+    }
+    const stopped = execute(ctx, stop, { timeoutMs: 60_000, harness: true });
+    if (stopped.code !== 0) {
+      err(display`Stop failed (exit ${stopped.code}): ${(stopped.err || stopped.out).trim().split('\n')[0]}\n`);
+      return 1;
+    }
   }
-  const stopped = execute(ctx, stop, { timeoutMs: 60_000, harness: true });
-  if (stopped.code !== 0) {
-    err(display`Stop failed (exit ${stopped.code}): ${(stopped.err || stopped.out).trim().split('\n')[0]}\n`);
-    return 1;
-  }
-  appendEvent(ctx, { event: 'closed', name: session['name'], ref: session['ref'], sessionId: session['sessionId'] ?? undefined, state: 'closed' });
+  if (!appendEvent(ctx, { event: 'closed', name: session['name'], ref: session['ref'], sessionId: session['sessionId'] ?? undefined, state: 'closed' })) return 1;
   if (json) printJson({ ok: true, reasons: [] });
   else out(display`Closed "${name}" (the conversation is kept).\n` + note);
   return 0;
+}
+
+function exitTmuxSession(ctx, adapter, session, runner, identity) {
+  if (!adapter.exitSteps || !adapter.readSessionCard || identity.socket !== runner.server) return false;
+  const pane = runner.pane(identity.pane_id);
+  if (!sameWindow(identity, pane?.tmux)) return false;
+  const options = { home: ctx.home, procDir: ctx.procDir, bin: ctx.harnessBin ?? ctx.config.harnesses?.[adapter.id]?.bin };
+  const card = adapter.readSessionCard(session.sessionId, options);
+  if (!card || (session.pid !== null && session.pid !== card.pid)) return false;
+  const parentOf = (pid) => parentPid(readProcStat(ctx, pid));
+  if (hasProcessAncestor(pane.panePid, card.pid, parentOf) !== true
+    || hasProcessAncestor(card.pid, ctx.selfPid, parentOf) !== false) return false;
+
+  const currentSteps = () => {
+    const screen = runner.capture(identity, { escapes: true });
+    return screen.code === 0 ? adapter.exitSteps(screen.out) : [];
+  };
+  let steps = currentSteps();
+  if (steps[0] === 'Escape') {
+    if (!runner.sendExitKey(identity, 'Escape', pane.panePid)) return false;
+    const deadline = performance.now() + 1000;
+    do {
+      sleep(100);
+      steps = currentSteps();
+    } while (steps[0] === 'Escape' && performance.now() < deadline);
+  }
+  if (steps[0] !== '/exit' || !steps.every((key) => runner.sendExitKey(identity, key, pane.panePid))) return false;
+
+  const deadline = performance.now() + ctx.stopWaitMs;
+  for (;;) {
+    try {
+      const stat = readFileSync(join(ctx.procDir, String(card.pid), 'stat'), 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+      if (['Z', 'X'].includes(fields[0]) || (/^\d+$/.test(fields[19] ?? '') && fields[19] !== card.procStart)) return true;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return true;
+      return false;
+    }
+    const left = deadline - performance.now();
+    if (left <= 0) return false;
+    sleep(Math.min(STOP_POLL_MS, left));
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1057,12 +1464,13 @@ function cmdCleanClose(ctx, values, positionals) {
   const refuse = (reasons) => show('refused', reasons);
 
   // 1. Which session: a session of the registry, not closed, and not the one that runs this command.
-  const { snap, hookEntries, live } = photograph(ctx, adapter, { record: false });
+  const { snap, entries, hookEntries, live } = photograph(ctx, adapter, { record: false });
   const named = snap.sessions.filter((session) => session['name'] === name && !session['unmanaged'] && session['state'] !== 'closed');
   const matching = sessionIdArg === undefined ? named : named.filter((session) => session['sessionId'] === sessionIdArg);
   if (matching.length === 0) return refuse(['session-not-found']);
   if (matching.length > 1) return refuse(['session-ambiguous']);
   const [session] = matching;
+  if (lastWindow(entries, session)) throw new Refusal('runner-not-supported', 'use close for a session in a recorded tmux window');
   if (!live.readable) return refuse(['facts-unreadable']);
   const { orchestrator } = snap;
   const sameId = typeof session['sessionId'] === 'string' && orchestrator?.['sessionId'] === session['sessionId'];
@@ -1209,19 +1617,24 @@ function cmdCleanClose(ctx, values, positionals) {
 // ---------------------------------------------------------------------------------------------
 // The command line
 
-const COMMON = { dir: { type: 'string' }, harness: { type: 'string' } };
+const COMMON = { dir: { type: 'string' }, harness: { type: 'string' }, config: { type: 'string' } };
 const COMMANDS = {
   launch: {
     options: {
       ...COMMON,
       name: { type: 'string' }, plan: { type: 'string' }, worktree: { type: 'string' }, tier: { type: 'string' }, 'prompt-file': { type: 'string' },
       'add-dir': { type: 'string', multiple: true }, 'permission-mode': { type: 'string' }, confirm: { type: 'boolean' }, json: { type: 'boolean' },
+      'harness-option': { type: 'string', multiple: true },
     },
     run: cmdLaunch,
   },
   orchestrator: { options: { ...COMMON, set: { type: 'boolean' }, name: { type: 'string' }, json: { type: 'boolean' } }, run: cmdOrchestrator },
   verdict: { options: { ...COMMON, name: { type: 'string' }, closable: { type: 'boolean' }, remaining: { type: 'boolean' } }, run: cmdVerdict },
   status: { options: { ...COMMON, json: { type: 'boolean' } }, run: cmdStatus },
+  open: { options: { ...COMMON, name: { type: 'string' }, launcher: { type: 'string' }, json: { type: 'boolean' } }, run: cmdOpen },
+  view: { options: { ...COMMON, name: { type: 'string' }, lines: { type: 'string' } }, run: cmdView },
+  resume: { options: { ...COMMON, name: { type: 'string' }, all: { type: 'boolean' }, confirm: { type: 'boolean' }, json: { type: 'boolean' } }, run: cmdResume },
+  attach: { options: { ...COMMON }, run: cmdAttach },
   close: {
     options: {
       ...COMMON, 'session-id': { type: 'string' }, check: { type: 'boolean' }, json: { type: 'boolean' }, base: { type: 'string' }, forge: { type: 'string' },
@@ -1256,7 +1669,7 @@ function usageError(message) {
 }
 
 /** The command line; returns the exit code. */
-export function run(argv) {
+export async function run(argv) {
   const [command, ...rest] = argv;
   if (command === undefined) return usageError('missing command');
   if (!Object.hasOwn(COMMANDS, command)) return usageError(`unknown command: ${command}`);
@@ -1270,13 +1683,19 @@ export function run(argv) {
     if (positionals.length > expected && expected === 0) throw new Usage(`unexpected argument: ${[command, ...positionals].join(' ')}`);
     const { dir } = values;
     if (dir !== undefined) ctx.dir = dir;
-    return spec['run'](ctx, values, positionals);
+    ctx.config = loadSessionsConfig(ctx, values.config);
+    ctx.harnessId = values.harness ?? DEFAULT_HARNESS;
+    return await spec['run'](ctx, values, positionals);
   } catch (error) {
     if (error instanceof Usage || (error && typeof error === 'object' && String(error['code']).startsWith('ERR_PARSE_ARGS'))) {
       return usageError(error['message']);
     }
-    if (error instanceof Refusal) {
+    if (error instanceof Refusal || typeof error?.refusal === 'string') {
       err(display`Refused (${error.refusal}): ${error['message']}\n`);
+      return 1;
+    }
+    if (error instanceof ConfigRefusal) {
+      err(`${error.message}\n`);
       return 1;
     }
     err(display`Failed: ${error?.['message'] ?? error}\n`);
@@ -1286,5 +1705,5 @@ export function run(argv) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   process.stdout.on('error', onStdoutError);
-  process.exitCode = run(process.argv.slice(2));
+  process.exitCode = await run(process.argv.slice(2));
 }

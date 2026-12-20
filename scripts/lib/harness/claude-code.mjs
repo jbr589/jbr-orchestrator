@@ -1,19 +1,11 @@
 // claude-code.mjs: the harness adapter of the session tooling, for Claude Code.
 //
-// The adapter is PURE as far as the sessions are concerned: it builds argv arrays and reads the text a
-// command printed; the CLI runs the commands. The one thing it reads from the machine is the home folder, to
-// name the settings file of the user. The interface is the eight members exported here, no more:
-//
-//   id, provider        who this adapter is; `provider` is the key of the model policy file
-//   listArgv()          the command that lists the sessions
-//   parseSessions(text) its output -> { sessions, warnings }
-//   launchArgv(opts)    the command that starts a background session
-//   parseLaunchOutput   its output -> the short id of the new session, or null
-//   stopArgv(ref)       the command that stops a session (never a deletion)
-//   permissionFiles(r)  the settings files that give the reference permission mode
+// The CLI runs the prepared commands. The adapter interprets the harness's
+// session list, settings, process cards and interactive exit prompt.
 
+import { readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, isAbsolute } from 'node:path';
+import { basename, join, isAbsolute } from 'node:path';
 
 export const id = 'claude-code';
 export const provider = 'anthropic';
@@ -105,12 +97,13 @@ function requireField(value, what) {
  * mode is refused here too. The prompt stays ONE element, intact; `--` precedes it when it looks like an option or
  * when `--add-dir` could take it for another directory.
  */
-export function launchArgv({ name, model, effort, permissionMode, addDirs, prompt } = {}) {
+export function launchArgv({ name, model, effort, permissionMode, addDirs, prompt, harnessOptions = [], deniedTools = [], interactive = false } = {}) {
   requireField(name, 'name');
   if (name.startsWith('-')) throw new Error('launchArgv: a name must not start with a dash');
   requireField(model, 'model');
   if (!isStr(prompt) || prompt === '') throw new Error('launchArgv: the prompt is empty');
-  const argv = ['claude', '--bg', '-n', name, '--model', model];
+  const argv = ['claude', ...(interactive ? [] : ['--bg']), '-n', name, '--model', model];
+  if (harnessOptions.includes('chrome')) argv.push('--chrome');
   if (effort !== undefined && effort !== null && effort !== '') {
     requireField(effort, 'effort');
     argv.push('--effort', effort);
@@ -127,6 +120,7 @@ export function launchArgv({ name, model, effort, permissionMode, addDirs, promp
     requireField(dir, 'add-dir');
     argv.push('--add-dir', dir);
   }
+  if (deniedTools.length > 0) argv.push(`--disallowedTools=${deniedTools.join(',')}`);
   if (prompt.startsWith('-') || dirs.length > 0) argv.push('--');
   argv.push(prompt);
   return argv;
@@ -153,4 +147,75 @@ export function permissionFiles(repo) {
     join(repo, '.claude', 'settings.json'),
     join(repo, '.claude', LOCAL_SETTINGS),
   ];
+}
+
+const CSI = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const HEADS_UP = /^[^\S\n]*(?:[│┃║▎][^\S\n]*)?(?:Heads up|You should know)(?::|[^\S\n]*[│┃║]?[^\S\n]*$)/m;
+
+function updateDim(params, dim) {
+  const codes = params.split(';');
+  for (let i = 0; i < codes.length; i++) {
+    const code = Number(codes[i]);
+    if (code === 38 || code === 48 || code === 58) {
+      if (codes[i + 1] === '5') i += 2;
+      else if (codes[i + 1] === '2') i += 4;
+    } else if (code === 0 || code === 22) dim = false;
+    else if (code === 2) dim = true;
+  }
+  return dim;
+}
+
+/** Return keys only when the latest input line is empty or contains only a dim suggestion. */
+export function exitSteps(screen) {
+  if (!isStr(screen)) return [];
+  const headsUp = HEADS_UP.test(screen.replace(CSI, ''));
+  const prompt = screen.split('\n').findLast((line) => /^\s*❯(?:\s|$)/u.test(line.replace(CSI, '')));
+  if (prompt === undefined) return headsUp ? ['Escape'] : [];
+  let dim = false;
+  let seenPrompt = false;
+  for (const token of prompt.matchAll(/\x1b\[([0-9;:]*)m|([\s\S])/gu)) {
+    const [, params, char] = token;
+    if (params !== undefined) dim = updateDim(params, dim);
+    else if (char === '\x1b') return [];
+    else if (!seenPrompt) seenPrompt = char === '❯';
+    else if (!/\s/u.test(char) && !dim) return [];
+  }
+  return [...(headsUp ? ['Escape'] : []), '/exit', 'Enter'];
+}
+
+/** Match an exact id and the process birth from the card; reused pids do not identify a session. */
+export function readSessionCard(sessionId, {
+  home = homedir(), procDir = '/proc', bin = 'claude', files,
+  readCard = (file) => readFileSync(join(home, '.claude', 'sessions', file), 'utf8'),
+  readProc = (pid, file) => readFileSync(join(procDir, String(pid), file), 'utf8'),
+} = {}) {
+  if (!isStr(sessionId) || !sessionId) return null;
+  try {
+    files ??= readdirSync(join(home, '.claude', 'sessions'));
+  } catch {
+    return null;
+  }
+  let found = null;
+  for (const file of files) {
+    const match = /^([1-9]\d*)\.json$/.exec(file);
+    if (!match || !Number.isSafeInteger(Number(match[1]))) continue;
+    const pid = Number(match[1]);
+    try {
+      const card = JSON.parse(readCard(file));
+      if (!isObj(card) || card.sessionId !== sessionId || (card.pid !== undefined && card.pid !== pid)
+        || !isStr(card.cwd) || !isAbsolute(card.cwd)
+        || !isStr(card.procStart) || !/^[1-9]\d*$/.test(card.procStart)) continue;
+      if (basename(readProc(pid, 'cmdline').split('\0')[0]) !== basename(bin)) continue;
+      const stat = readProc(pid, 'stat');
+      const end = stat.lastIndexOf(')');
+      if (end < 0) continue;
+      const [state, ...fields] = stat.slice(end + 1).trim().split(/\s+/);
+      if (['Z', 'X'].includes(state) || fields[18] !== card.procStart) continue;
+      if (found) return null;
+      found = { ...card, pid };
+    } catch {
+      // An unreadable or stale card does not identify a live process.
+    }
+  }
+  return found;
 }

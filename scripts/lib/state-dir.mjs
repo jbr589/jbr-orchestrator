@@ -16,6 +16,7 @@
 import { isAbsolute, join } from 'node:path';
 
 const FOLDER = 'jbr-orchestrator';
+export { FOLDER as APP_FOLDER };
 // Written in pieces: in one piece the name would read as a dotted host name.
 const PID_FILE = ['serve', 'pid'].join('.');
 

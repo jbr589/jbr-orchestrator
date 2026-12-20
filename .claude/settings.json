@@ -18,6 +18,14 @@
             "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/plan-prompt-detect.mjs\""
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/tab-state-working.mjs\""
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -31,7 +39,7 @@
         ]
       },
       {
-        "matcher": "Edit|MultiEdit|NotebookEdit|Write",
+        "matcher": "Edit|Write",
         "hooks": [
           {
             "type": "command",
@@ -49,7 +57,7 @@
         ]
       },
       {
-        "matcher": "Bash",
+        "matcher": "Bash|EnterWorktree",
         "hooks": [
           {
             "type": "command",
@@ -72,6 +80,16 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/report-detect.mjs\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/tab-state-done.mjs\""
           }
         ]
       }

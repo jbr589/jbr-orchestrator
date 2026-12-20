@@ -9,6 +9,7 @@
 // a documented default) and a "warning: ..." line is returned in `warnings`.
 
 import path from 'node:path';
+import { sessionsSchema } from './config-core.mjs';
 
 const posix = path.posix;
 
@@ -16,7 +17,7 @@ const posix = path.posix;
 // Vocabularies
 
 /** Events of the journal (closed table). */
-export const EVENTS = Object.freeze(['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned']);
+export const EVENTS = Object.freeze(['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned', 'window']);
 /** States of a session (closed table). `closed` means closed by the tool. */
 export const STATES = Object.freeze(['working', 'blocked', 'idle', 'stopped', 'done', 'failed', 'closed', 'unknown']);
 /** States in which a session can still act: never closable. */
@@ -72,6 +73,16 @@ export function journalPath(dir) {
 
 const TEXT_FIELDS = ['name', 'ref', 'sessionId', 'plan', 'repo', 'worktree'];
 
+/** A window identity is tied to one birth of the named tmux server. */
+export function parseTmuxIdentity(value) {
+  if (!isObj(value) || Object.keys(value).length !== 5) return null;
+  const { socket, server_pid, server_started, window_id, pane_id } = value;
+  if (!isStr(socket) || !/^[A-Za-z0-9._-]{1,64}$/.test(socket)
+    || !Number.isSafeInteger(server_pid) || server_pid <= 0 || !Number.isSafeInteger(server_started) || server_started <= 0
+    || !isStr(window_id) || !/^@\d+$/.test(window_id) || !isStr(pane_id) || !/^%\d+$/.test(pane_id)) return null;
+  return { socket, server_pid, server_started, window_id, pane_id };
+}
+
 const isCount = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 /** The cost of a cleaned line: `{ durationMs >= 0, costUsd >= 0, lowerBound: boolean }`. */
 const validCost = (cost) => isObj(cost) && isCount(cost['durationMs']) && isCount(cost['costUsd']) && typeof cost['lowerBound'] === 'boolean';
@@ -106,6 +117,18 @@ export function journalEvent(fields, { now = new Date() } = {}) {
   for (const key of TEXT_FIELDS) {
     const value = input[key];
     if (isStr(value) && clean(value) !== '') line[key] = clean(value);
+  }
+  if (event === 'window') {
+    const tmux = parseTmuxIdentity(input.tmux);
+    if (!tmux || !line.sessionId) {
+      return { line: null, warnings: ['warning: journal: window requires a session id and a valid tmux identity, line dropped'] };
+    }
+    line.tmux = tmux;
+  }
+  if (event === 'launched' && input['harness'] !== undefined) {
+    const harness = input['harness'];
+    if (isStr(harness) && Object.hasOwn(sessionsSchema.harnesses.fields, harness)) line['harness'] = harness;
+    else warnings.push('warning: journal: harness outside the vocabulary, dropped');
   }
   if (isPosInt(input['pid'])) line['pid'] = input['pid'];
   const state = input['state'];
@@ -188,6 +211,11 @@ export function parseJournal(text) {
     }
     if (!EVENTS.includes(parsed['event'])) {
       warnings.push(`warning: ${where}: event ${JSON.stringify(parsed['event'])} is not in the table, dropped`);
+      return;
+    }
+    if (parsed.event === 'window' && (!isStr(parsed.name) || !parsed.name || !isStr(parsed.sessionId)
+      || !parsed.sessionId || !parseTmuxIdentity(parsed.tmux))) {
+      warnings.push(`warning: ${where}: invalid window identity, dropped`);
       return;
     }
     entries.push(parsed);
@@ -647,7 +675,7 @@ export function addDirGuard(dirs, repoWorktrees) {
  * subscription to its merge with the forge watcher of the tool (and tells what each outcome of `wait` means).
  * The suffix names no harness and no way of sending.
  */
-export function promptSuffix({ toolPath, name } = {}) {
+export function promptSuffix({ toolPath, name, askCanClose = true } = {}) {
   if (!isAbsolutePath(toolPath) || CONTROL_RE.test(toolPath)) throw new Error('promptSuffix: an absolute tool path is expected');
   if (!isStr(name) || name === '' || CONTROL_RE.test(name)) throw new Error('promptSuffix: a session name without control characters is expected');
   const root = toolPath.replace(/\/+$/, '');
@@ -672,7 +700,7 @@ export function promptSuffix({ toolPath, name } = {}) {
     '- Outcome of `wait` (it prints a `WATCHER <verdict> ...` line): `merged` (exit 0): write nothing, go on to the end of the plan. `failed` (exit 1): it is yours; fix it, push, subscribe again (the arming is lost on a red pipeline) and send a new report at the new SHA, or report `Verdict: blocked` (name of the failed job and its URL). `closed`, `not-found` or `expired`: report `Verdict: blocked`.',
     '- `watcher-silent` (exit 2): without sending any extra message, wait for your pipeline once, in the background, through the command line tool of your forge: poll its status every 60 seconds, for 60 minutes at most. Green pipeline: write nothing more. Red pipeline: fix it, or report `Verdict: blocked` (name of the failed job and its URL). When the time is up with no result, report the blocker. Mention the silent watcher in `Open points` of the next report due.',
     '- If `subscribe` is refused, say so in `Open points` of the report.',
-    `- End of plan: run \`/ask-can-close\`, then record the verdict with \`${tool} verdict --name ${name} --closable\` (or \`--remaining\` if something is left). Without a recent verdict, the orchestrator cannot close you.`,
+    `- End of plan: ${askCanClose ? 'run `/ask-can-close`, then record' : 'record'} the verdict with \`${tool} verdict --name ${name} --closable\` (or \`--remaining\` if something is left). Without a recent verdict, the orchestrator cannot close you.`,
     '- Do not close yourself: the orchestrator closes you after its guard; your questions and approvals stay in this session.',
     '',
   ].join('\n');
@@ -689,7 +717,7 @@ export function validatePrompt(prompt) {
 // ---------------------------------------------------------------------------------------------
 // Model policy
 
-const LAUNCH_TIERS = ['fast', 'standard', 'deep'];
+export const LAUNCH_TIERS = Object.freeze(['fast', 'standard', 'deep', 'apex']);
 
 /**
  * Minimal reader of the model policy file: `[a.b]` sections, `key = "value"` lines, `#` comments. A line it
@@ -721,13 +749,20 @@ function readTable(text) {
 
 /**
  * Model and reasoning effort of a tier for a provider, read from the text of the model policy file:
- * `{ ok, model, effort, warnings }` (a refusal adds `reason`). Only `fast`, `standard` and `deep` resolve; a
- * tier with no model for the provider is refused (a declared fallback is not followed); no effort is `null`.
+ * `{ ok, model, effort, warnings }` (a refusal adds `reason`). A tier with no model for the provider is
+ * refused (a declared fallback is not followed); no effort is `null`. An overlay replaces individual
+ * keys after its entire syntax has been checked.
  */
-export function readPolicy(text, { provider, tier } = {}) {
+export function readPolicy(text, { provider, tier, overlay } = {}) {
   const refuse = (reason, warnings = []) => ({ ok: false, model: null, effort: null, reason, warnings });
   if (!isStr(text)) return refuse('the model policy is not readable');
   const { sections, warnings } = readTable(text);
+  if (overlay !== undefined) {
+    for (const [section, settings] of overlay) {
+      if (!sections.has(section)) sections.set(section, new Map());
+      for (const [key, value] of settings) sections.get(section).set(key, value);
+    }
+  }
   if (!isStr(provider) || provider === '') return refuse('no provider given', warnings);
   if (!isStr(tier) || !LAUNCH_TIERS.includes(tier)) return refuse(`tier ${JSON.stringify(tier) ?? 'undefined'} is not one of ${LAUNCH_TIERS.join('|')}`, warnings);
   const tiers = sections.get(`tiers.${provider}`);
@@ -736,6 +771,13 @@ export function readPolicy(text, { provider, tier } = {}) {
   if (model === undefined || model === '') return refuse(`no model for tier ${tier} with provider "${clean(provider)}"`, warnings);
   const effort = sections.get(`efforts.${provider}`)?.get(tier);
   return { ok: true, model, effort: effort === undefined || effort === '' ? null : effort, warnings };
+}
+
+/** The overlay uses the same policy syntax, but unreadable lines refuse the entire file. */
+export function parsePolicyOverlay(text) {
+  if (CONTROL_RE.test(text.replace(/[\t\r\n]/g, ''))) return null;
+  const { sections, warnings } = readTable(text);
+  return warnings.length === 0 ? sections : null;
 }
 
 // ---------------------------------------------------------------------------------------------

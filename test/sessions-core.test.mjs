@@ -76,10 +76,12 @@ const CONTROL = /[\u0000-\u001f\u007f]/;
 // ---------------------------------------------------------------------------------------------
 describe('closed vocabularies', () => {
   it('has the eight events, the eight states, the two verdicts and the twenty-four reasons of the contract', () => {
+    // R2: the journal also records the tmux `window` event; the eight original events keep their order, the place of `window` is free.
     assert.deepEqual(
-      [...core.EVENTS],
+      [...core.EVENTS].filter((event) => event !== 'window'),
       ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned'],
     );
+    assert.ok(core.EVENTS.includes('window'), 'the journal vocabulary has the window event');
     assert.deepEqual(
       [...core.STATES],
       ['working', 'blocked', 'idle', 'stopped', 'done', 'failed', 'closed', 'unknown'],
@@ -1445,13 +1447,14 @@ describe('readPolicy(text, { provider, tier }) -> { ok, model, effort, warnings 
     assert.equal(read('github-copilot', 'standard')['ok'], true);
   });
 
-  it('refuses a provider the policy does not know, and a tier outside fast, standard and deep (even one the policy defines)', () => {
+  it('refuses unknown providers and tiers and reads a policy-defined apex', () => {
     assert.equal(read('nobody', 'standard')['ok'], false);
     for (const tier of ['apex', 'inherit', 'FAST', '', undefined, null, 'standard ']) {
       assert.equal(read('anthropic', tier)['ok'], false, String(tier));
     }
     const text = '[tiers.anthropic]\napex = "model-apex"\nstandard = "model-std"\n';
-    assert.equal(read('anthropic', 'apex', text)['ok'], false);
+    // R2 adds apex to the tier vocabulary, but it still needs a provider policy entry.
+    assert.equal(read('anthropic', 'apex', text)['model'], 'model-apex');
     assert.equal(read('anthropic', 'standard', text)['model'], 'model-std');
   });
 
@@ -1501,8 +1504,14 @@ describe('harness registry: adapterFor(id)', () => {
     }
   });
 
+  it('gives the opencode adapter for its id', () => {
+    // R2: opencode joins the closed registry (it was null before).
+    assert.equal(registry.adapterFor('opencode')?.id, 'opencode');
+  });
+
   it('gives null for any other id: no adapter is implemented for them, and nothing is looked up among inherited properties', () => {
-    for (const id of ['opencode', 'pi', 'none', '', 'Claude-Code', 'claude-code ', undefined, null, 42, {}, '__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+    // R2: opencode is no longer in this list; pi and the rest still have no adapter.
+    for (const id of ['pi', 'none', '', 'Claude-Code', 'claude-code ', undefined, null, 42, {}, '__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
       assert.equal(registry.adapterFor(id), null, JSON.stringify(id));
     }
   });
@@ -1510,11 +1519,13 @@ describe('harness registry: adapterFor(id)', () => {
 
 // ---------------------------------------------------------------------------------------------
 describe('adapter claude-code: the members of the adapter interface, exactly', () => {
-  it('exports these eight members and nothing else (no reportInstruction: the report is not tied to a harness)', () => {
+  it('exports these ten members and nothing else (no reportInstruction: the report is not tied to a harness)', () => {
     assert.equal(claude.id, 'claude-code');
     assert.equal(claude.provider, 'anthropic');
+    // R2: the adapter owns the graceful close protocol (exitSteps) and the reading of its session card (readSessionCard).
     assert.deepEqual(sorted(Object.keys(claudeLoaded.module)), sorted([
       'id', 'provider', 'listArgv', 'parseSessions', 'launchArgv', 'parseLaunchOutput', 'stopArgv', 'permissionFiles',
+      'exitSteps', 'readSessionCard',
     ]));
   });
 

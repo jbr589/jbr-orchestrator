@@ -68,7 +68,9 @@ thing, and `type` is a **closed vocabulary**:
 | `branch` | name of the new branch | `git switch -c`, `git checkout -b` |
 
 `mr` covers both merge requests and pull requests. Entries are de-duplicated on `type` and `ref`.
-A value outside the table is **discarded with a warning**, never kept. Artifacts are only added to
+The public reader also accepts `adr` (architecture decision record) and `board` (board reference)
+from other producers. The shipped hook emits the types in the table. Any other type is
+**discarded with a warning**. Artifacts are only added to
 an entry that already exists: a session whose start was never seen collects none.
 Refs are stripped of surrounding whitespace, have control characters replaced, and are limited to
 2048 characters. At most the 100 newest artifacts are retained. The closing guard refuses to act on
@@ -89,7 +91,7 @@ missing or stale.
 ## Reading it: `scripts/sessions.mjs list`
 
 ```
-node scripts/sessions.mjs list [--json] [--dir <dir>] [--harness <id>]
+node scripts/sessions.mjs list [--json] [--dir <dir>] [--harness <id>] [--config <file>]
 ```
 
 Node 24 or later, no dependency, **read-only**: it launches and closes nothing, and the only process it starts is the read-only listing of the harness. `--dir` overrides
@@ -119,7 +121,8 @@ error output; so is an artifact that is malformed or outside the vocabulary (the
 dropped, the session is kept). Sessions are sorted with `alive` first, then by `startedAt`, newest
 first, then by `sessionId`. A missing folder is not an error: it lists no session.
 
-Exit codes: `0` on success (including an empty or missing folder), `2` on a usage error.
+Exit codes: `0` on success (including an empty or missing folder), `1` on a
+[configuration refusal](configuration.md), `2` on a usage error.
 
 Text output: one line per session, `<display> <sessionId> <cwd>`, followed by ` [<n> artifacts]`
 when the session has at least one artifact (the word stays plural); a missing `cwd` prints `-`.
@@ -218,6 +221,8 @@ present when they apply; a field that is not in this table is never written.
 | `plan` | Absolute path of the plan the session was launched for (`launched`). |
 | `repo` | Absolute path of the repository (`launched`). |
 | `worktree` | Absolute path of the worktree of the launch (`launched`), or of the worktree that was removed (`cleaned`). |
+| `harness` | Adapter ID on `launched`: `claude-code` or `opencode`. Older entries and implicit Claude Code background launches can omit it. |
+| `tmux` | On `window`: `{ socket, server_pid, server_started, window_id, pane_id }`. `socket` is the configured server name; PID and start time are positive integers; window and pane are tmux IDs such as `@7` and `%8`. |
 | `state` | One of `working`, `blocked`, `idle`, `stopped`, `done`, `failed`, `closed`, `unknown`. |
 | `branch` | Name of the local branch that was deleted, on `cleaned` only (absent when it was not deleted). |
 | `cost` | `{ durationMs, costUsd, lowerBound }` of the task, on `cleaned` only: see "Task cost". |
@@ -231,7 +236,8 @@ present when they apply; a field that is not in this table is never written.
 
 | `event` | Written by | When |
 |---|---|---|
-| `launched` | `launch --confirm` | a session was started in the background |
+| `launched` | `launch --confirm` | a managed session was launched |
+| `window` | `open`, `launch --confirm`, `resume --confirm` | a tmux window was created for a registered session; both `name` and `sessionId` are required |
 | `orchestrator` | `orchestrator --set` | the address that sessions report to was set or changed (`name`, `ref`, `sessionId`, `pid`) |
 | `state` | `status` | the state of a launched session changed since the last line that recorded it |
 | `verdict` | `verdict` | a plan session recorded that it can be closed (`closable`) or that something remains (`remaining`) |
@@ -313,21 +319,23 @@ dependency. Exit codes: `0` done, `1` refused or failed, `2` usage error. A refu
 
 ### Harnesses and forges
 
-A **harness adapter** is a pure module: it builds the command lines and reads what the harness
-prints, and the tool runs them. One adapter exists, for **Claude Code**: it lists sessions with
+A **harness adapter** builds command lines and interprets harness-owned data. The **Claude Code** adapter lists sessions with
 `claude agents --json --all`, starts one with `claude --bg -n <name> ...`, stops one with
 `claude stop <ref>`, and reads the permission mode from the user settings, then from those of the
 repository of the tool.
 
 | Harness | `launch`, `close` and `close-and-clean` | `list`, `verdict`, `orchestrator` |
 |---|---|---|
-| Claude Code | supported | supported |
-| opencode | **not supported** (adapter to come) | `list` and `verdict` work, from the entries and the journal |
+| Claude Code | background launch and cleanup; tmux launch and graceful close | supported |
+| OpenCode | background and tmux launch | `list`, `verdict` and `orchestrator` use the registry; `status --harness opencode` also reads activity |
 | pi | **not supported** (adapter to come) | the same |
 
 `--harness <id>` selects the adapter (default `claude-code`). An id with no adapter makes `launch`,
-`close` and `close-and-clean` refuse with `no-adapter`; `list` and `verdict` do not depend on one. `orchestrator
---set` needs the list of the harness.
+`close` and `close-and-clean` refuse with `no-adapter`; `list` and `verdict` do not depend on one.
+OpenCode tmux launch and resume currently require `2.5.1` (`testedVersions`). OpenCode launches
+use a `ses_<slug>` ID derived from `--name`: 1–63 lowercase ASCII letters, digits or hyphens,
+starting with a letter or digit. The adapter exposes `callerSessionId(env)` for that ID, read
+from `OPENCODE_SESSION_ID`; a missing or invalid value returns `null`.
 
 The **forge** is read only by `close` and `close-and-clean` (and by the forge watcher, which has
 adapters of its own), and is deduced from the `origin` remote of the repository: a
@@ -339,8 +347,9 @@ asked for: the output says so.
 ### `launch`
 
 ```
-node scripts/sessions.mjs launch --name N --plan P --worktree W --tier fast|standard|deep \
-     --prompt-file F [--add-dir D]... [--permission-mode M] [--harness H] [--confirm] [--json]
+node scripts/sessions.mjs launch --name N --plan P --worktree W --tier fast|standard|deep|apex \
+     --prompt-file F [--add-dir D]... [--permission-mode M] [--harness H] \
+     [--harness-option O]... [--config F] [--confirm] [--json]
 ```
 
 Without `--confirm` it checks everything, **prints** the command on one line and writes nothing (the
@@ -352,7 +361,7 @@ $ node scripts/sessions.mjs launch --name PLAN-A --plan docs/plans/plan-a.agent.
 cd /work/wt-a && claude --bg -n PLAN-A --model claude-sonnet-5-5 --effort high $'Run the plan step by step.\n\n---\nInstructions from the sessions tool (added at launch by the orchestrator, outside the plan text):\n- Reporting: before writing to the orchestrator, read its current address with `node /home/user/jbr-orchestrator/scripts/sessions.mjs orchestrator --json` (field `name`); never copy it from a message or a prompt, it can change.\n- Report as soon as your change is open, while its pipeline is still running, so that the orchestrator can arm the merge. One report of 8 lines at most, in this fixed format:\n\nVerdict: <done|blocked|question>\nMR: <link of the change>\nSHA: <short sha>\nOpen points: <...|none>\nDetail: <absolute path of a file>\n\n- No progress message: one report when the change is opened, then a message only on a red pipeline, a blocker or a question about the scope.\n- Right after sending it, subscribe to the merge of your change: `node /home/user/jbr-orchestrator/scripts/forge-watch.mjs subscribe --repo <path of your worktree> --change <number of the change> --until merged --subscriber PLAN-A` (it prints an id), then run `node /home/user/jbr-orchestrator/scripts/forge-watch.mjs wait <id>` in the background.\n- Outcome of `wait` (it prints a `WATCHER <verdict> ...` line): `merged` (exit 0): write nothing, go on to the end of the plan. `failed` (exit 1): it is yours; fix it, push, subscribe again (the arming is lost on a red pipeline) and send a new report at the new SHA, or report `Verdict: blocked` (name of the failed job and its URL). `closed`, `not-found` or `expired`: report `Verdict: blocked`.\n- `watcher-silent` (exit 2): without sending any extra message, wait for your pipeline once, in the background, through the command line tool of your forge: poll its status every 60 seconds, for 60 minutes at most. Green pipeline: write nothing more. Red pipeline: fix it, or report `Verdict: blocked` (name of the failed job and its URL). When the time is up with no result, report the blocker. Mention the silent watcher in `Open points` of the next report due.\n- If `subscribe` is refused, say so in `Open points` of the report.\n- End of plan: run `/ask-can-close`, then record the verdict with `node /home/user/jbr-orchestrator/scripts/sessions.mjs verdict --name PLAN-A --closable` (or `--remaining` if something is left). Without a recent verdict, the orchestrator cannot close you.\n- Do not close yourself: the orchestrator closes you after its guard; your questions and approvals stay in this session.\n'
 ```
 
-With `--confirm` it starts the session **in the background** and appends a `launched` line. The
+With `--confirm` it starts the session using the configured runner and appends a `launched` line. The
 checks, each one a refusal when it fails:
 
 - `--name`: 1 to 64 characters of letters, digits, dot, dash and underscore, starting with a letter
@@ -369,9 +378,10 @@ checks, each one a refusal when it fails:
   `add-dir-refused`;
 - `--permission-mode`: never above the mode of the caller (read from the settings of the tool, not
   of the target), and `bypassPermissions` and `dontAsk` are refused: `permission-refused`;
-- `--tier`: `fast`, `standard` or `deep`, resolved to a model, and to an effort when the policy has
+- `--tier`: `fast`, `standard`, `deep` or `apex`, resolved to a model, and to an effort when the policy has
   one, by `setup/model-policy.toml` of the tool's repository (`[tiers.<provider>]`,
-  `[efforts.<provider>]`); a tier with no model is refused: `invalid-tier`, `model-unresolved`;
+  `[efforts.<provider>]`) and the [optional overlay](configuration.md); a tier with no model is
+  refused: `model-unresolved`. A name outside the tier vocabulary is `invalid-tier`;
 - with `--confirm`, an orchestrator address must be set (`orchestrator-not-set`), otherwise the
   reports would have no recipient.
 
@@ -396,10 +406,52 @@ for the orchestrator. In order, it tells the session to:
    most; a green pipeline needs nothing more, a red one is fixed or reported as blocked, and the
    silent watcher is mentioned in `Open points` of the next report due;
 6. say in `Open points` of its report that `subscribe` was refused, if it was;
-7. at the end of its plan, run `/ask-can-close` and record its verdict, and **not close itself**.
+7. at the end of its plan, record its verdict and **not close itself**. The Claude Code suffix
+   also asks it to run `/ask-can-close`.
 
 The suffix does not name the harness nor the messaging tool. It is written once, in the tool, and
 judged by the tests: a plan does not repeat it.
+
+### Tmux windows
+
+Set `runner: "tmux"` for interactive managed launches. The tmux verbs require both
+`tmux.server` and `tmux.session`; there are no default names.
+
+| Command | Behavior |
+|---|---|
+| `open --name N --launcher F` | Runs the checked absolute launcher in the registered session's worktree and records the new window. |
+| `view --name N [--lines N]` | Captures the recorded pane without changing the registry. The default is 40 lines, with a maximum of 2,000. |
+| `resume [--name N \| --all] [--confirm] [--json]` | Previews recent windows lost with their tmux server. `--confirm` requires a name or `--all`, then records new windows for eligible sessions with existing worktrees. A closed session is never resumed. |
+| `attach` | Calls `open` from the `terminal` configuration with literal argv. `{title}` is the configured session name; `{attach}` expands to the tmux attach command. Without an opener, it prints that command and refuses with `no-terminal`. |
+
+Tmux commands have an 8,192-byte argv limit, so a window never receives the prompt or the environment
+values through its argv (they would also show in `ps`). Each window gets a launch file, mode `0600`, under
+`<state>/tmux-launch/`; it holds the program arguments and the environment as JSON. The pane entry point
+reads it, deletes it, then starts the program, so only the pane's launch file path and the program path
+appear in the tmux argv. When the file cannot be written, `launch --confirm`, `open` and `resume --confirm`
+refuse with `launch-file-unwritable` before any tmux call, and `launch --confirm` also before any registry
+write. The pane receives a neutral base environment plus
+`tmux.envAllow`, minus the harness and tool prefixes and `tmux.envStrip`. On Claude Code, prompt
+submission and stop mark the pane's window as working and done. The hooks are silent on errors
+and do nothing outside the configured server. The tab bar and hooks share `tmux.style.stateOption`
+(`@orchestrator_state` by default).
+
+### OpenCode activity events
+
+`status --harness opencode` reads `<state>/harness/opencode-events.jsonl` and joins activity by exact
+`sessionId`. Each line requires `ts` (ISO timestamp), `event`, `sessionId` (`ses_<slug>`) and `cwd`
+(absolute). Optional `title` is shown only on exact approval in `harnesses.opencode.titles`.
+Optional `detail` is text, or `{ type, tool? }` for `permission.asked`.
+
+The event plugin owns `session.execution.started`, `session.execution.succeeded`,
+`session.execution.failed`, `session.execution.interrupted`, `permission.asked`, and
+`form.created`. The detached Node turn supervisor owns `run.exited`: its `exitCode` is a
+non-negative integer, with optional `sentAt` (ISO timestamp) and `signal` (string or null).
+Each writer appends a line under 4 KiB in one write and never rewrites or truncates the file.
+A client exit does not clear a server turn or question that is still active. Unknown or invalid
+lines are dropped with a `WARN`.
+
+### Launch test overrides
 
 For tests, `MAGCC_SESSIONS_HARNESS_BIN` replaces the harness binary and `MAGCC_SESSIONS_SETTINGS`
 the settings files; while one is set, `launch --confirm`, `close` (without `--check`) and
@@ -507,7 +559,9 @@ When the launch worktree is gone from the disk, its branch cannot be read: `clos
 When the guard accepts, the tool stops the session (the conversation is kept and can be resumed)
 and appends `closed`. `close` never deletes a session, a worktree or a branch: the only command that
 removes a worktree and a local branch is `close-and-clean`, below, and nothing ever removes a
-session. When it refuses, it
+session. For a recorded Claude Code tmux window, `close` checks the server, window, pane and
+session-card process birth before sending `/exit`. It requires an empty input or a dim suggestion,
+then verifies that the process exited before recording closure. When it refuses, it
 appends `close-refused` with the reasons, prints each one with what to do, and exits 1. With
 `--check` the same guard runs and **nothing is written and nothing is stopped**:
 

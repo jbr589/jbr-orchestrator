@@ -122,8 +122,10 @@ const MERGE_SHA = 'f0e1d2c3b4a5968778695a4b3c2d1e0f11223344';
 // The pure core.
 
 describe('core: the tables', () => {
-  it('has the eight events of the journal, `cleaned` last', () => {
-    assert.deepEqual([...core.EVENTS], ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned']);
+  it('has the eight events of the journal, `cleaned` last of them', () => {
+    // R2: the journal also records the tmux `window` event; the place of `window` among them is free.
+    assert.deepEqual([...core.EVENTS].filter((event) => event !== 'window'), ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned']);
+    assert.ok(core.EVENTS.includes('window'), 'the journal vocabulary has the window event');
   });
 
   it('has the reasons of close-and-clean after the twelve of close, in the order of the plan', () => {

@@ -1,0 +1,9 @@
+id          = "tab-state-done"
+description = "Marks the current tmux window as done when a turn stops."
+event       = "stop"
+match       = []
+impl        = "impl/tab-state-done.mjs"
+contract    = "block-on-exit-2"
+# Only this target has a verified stop hook running in the stopping pane's
+# environment. The body uses no payload and always exits normally.
+targets     = ["claude-code"]

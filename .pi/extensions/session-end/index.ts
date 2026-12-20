@@ -31,6 +31,7 @@ export default function (pi) {
     const payload = {
       session_id: ctx?.sessionManager?.getSessionId?.(),
       cwd: ctx?.cwd, reason: event?.reason,
+      harness: "pi",
     }
     const r = await runGuard(payload)
     if (r.code === 2) throw new Error(r.stderr.trim() || "blocked by guard")
