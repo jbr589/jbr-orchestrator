@@ -121,6 +121,10 @@ import {
 } from './lib/thread-io.mjs';
 import { classifyHttp, readHttpResponse, validateChange } from './lib/forge-watch-core.mjs';
 import { readRepositoryConfig } from './lib/forge-config-io.mjs';
+import { applyPlan, inspectTargets, readExclude, readToolSources } from './lib/provision-io.mjs';
+import {
+  baseMissingMessage, chooseBase, hookWiring, planProvision, provisionedFiles, provisionLines, SETTINGS_TARGET,
+} from './lib/provision-core.mjs';
 import { changeArgv as githubChangeArgv } from './lib/forge/gh.mjs';
 import { changeArgv as gitlabChangeArgv } from './lib/forge/glab.mjs';
 import { APP_FOLDER, stateRoot } from './lib/state-dir.mjs';
@@ -799,6 +803,64 @@ function createOpenCodeSession(ctx, adapter, { sessionId, name, worktree, denied
   }
 }
 
+/**
+ * The provisioning of a linked worktree of a repository that is not the tool's own (see `provision-core.mjs`): what
+ * `launch` would copy and exclude, or a refusal. `null` when there is nothing to do (another harness, or the tool's own
+ * repository, which carries its commands and hooks already). Reads only; `apply()` writes.
+ */
+function prepareProvision(ctx, adapter, worktree) {
+  if (adapter.id !== 'claude-code') return null;
+  const common = (folder) => {
+    const probe = git(ctx, ['-C', folder, 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+    return probe.code === 0 && isAbsolute(probe.out.trim()) ? realOrRaw(probe.out.trim()) : null;
+  };
+  const commonDir = common(worktree);
+  if (commonDir === null) {
+    warn('provisioning is skipped: the git directory of the worktree cannot be read, so the commands and hooks of the tool are not provisioned');
+    return null;
+  }
+  if (commonDir === common(TOOL_ROOT)) return null;
+
+  const sources = readToolSources(TOOL_ROOT);
+  const listed = provisionedFiles(sources.relatives);
+  const want = new Map(listed.files.map((path) => [path, sources.contents.get(path.slice('.claude/'.length))]));
+  const warnings = [...sources.warnings, ...listed.warnings];
+  const wiring = sources.settingsText === null
+    ? { text: null, warnings: ['the tool has no .claude/settings.json: no hook is wired'] }
+    : hookWiring(sources.settingsText, listed.files.filter((path) => path.startsWith('.claude/hooks/')));
+  warnings.push(...wiring.warnings);
+  if (wiring.text !== null) want.set(SETTINGS_TARGET, Buffer.from(wiring.text));
+  const files = [...want.keys()].sort();
+  if (files.length === 0) return { plan: { status: 'unchanged' }, warnings, lines: () => [], apply: () => [] };
+
+  const tracked = git(ctx, ['--literal-pathspecs', '-C', worktree, 'ls-files', '-z', '--', ...files]);
+  if (tracked.code !== 0) throw new Refusal('provision-refused', 'the files tracked by the worktree cannot be listed: nothing was provisioned');
+  const exclude = readExclude(commonDir);
+  if (exclude.problem) throw new Refusal('provision-refused', display`${exclude.problem}: nothing was provisioned`);
+  const plan = planProvision({
+    files,
+    facts: inspectTargets(worktree, files, want, new Set(tracked.out.split('\0').filter(Boolean))),
+    excludeText: exclude.text,
+  });
+  if (plan.status === 'refused') {
+    const named = plan.refusals.map(({ path, reason }) => `${path} (${reason})`).join(', ');
+    throw new Refusal('provision-refused', display`refusing to write ${named}: nothing was provisioned and nothing was launched`);
+  }
+  return {
+    plan,
+    warnings,
+    lines: (confirmed) => provisionLines(plan, { confirmed, excludeFile: exclude.file }),
+    apply() {
+      if (plan.status !== 'provisioned') return { written: [], same: [], differing: [] };
+      try {
+        return applyPlan({ worktree, plan, want, exclude });
+      } catch (error) {
+        throw new Refusal('provision-failed', display`cannot provision ${error instanceof Error ? error.message : String(error)}: nothing was launched`);
+      }
+    },
+  };
+}
+
 async function cmdLaunch(ctx, values) {
   const {
     name, plan, worktree: worktreeArg, tier, 'prompt-file': promptFile, 'add-dir': addDirsArg, 'permission-mode': modeArg, confirm, json,
@@ -898,10 +960,17 @@ async function cmdLaunch(ctx, values) {
     warn('no orchestrator address set: run "orchestrator --set --name <name>" before --confirm');
   }
 
+  const provisioning = prepareProvision(ctx, adapter, worktree);
   if (!confirm) {
+    for (const line of [...(provisioning?.warnings ?? []).map((text) => `warning: ${text}`), ...(provisioning?.lines(false) ?? [])]) err(display`${line}\n`);
     if (json) printJson({ confirmed: false, ...summary, command });
     else out(display`${command}\n`);
     return 0;
+  }
+  if (provisioning) {
+    const applied = provisioning.apply();
+    const raced = applied.differing.map((path) => `warning: ${path} appeared during the launch and is not the tool's file: it is not overwritten`);
+    for (const line of [...provisioning.warnings.map((text) => `warning: ${text}`), ...provisioning.lines(true), ...raced]) err(display`${line}\n`);
   }
 
   if (tmux || adapter.superviseTurn) {
@@ -1197,11 +1266,35 @@ function refuseClose(ctx, { name, session, reasons, check, json }) {
   return 1;
 }
 
+/** An empty `--base` is a usage error: it must not fall back silently to another base. */
+function requireBaseFlag(command, baseFlag) {
+  if (baseFlag === '') throw new Usage(`${command}: --base needs a branch name (it is empty)`);
+}
+
+/** The base branch of a close: `--base`, else `baseBranch` of the repository file, else `main` (`{ base, source }`). */
+function closeBase(baseFlag, repo) {
+  if (baseFlag !== undefined) return chooseBase({ flag: baseFlag });
+  const { config, error } = readRepositoryConfig(repo);
+  if (error) throw new Refusal('config-refused', error);
+  return chooseBase({ configured: config.baseBranch });
+}
+
+/**
+ * Refuses, naming the base, when the base that nobody asked for (the repository file or the default) has no `origin/<base>` in
+ * the repository (after the fetch). A base given with `--base` keeps the guard's own refusal.
+ */
+function requireBaseRef(ctx, repo, chosen) {
+  if (chosen.source !== 'flag' && git(ctx, ['-C', repo, 'rev-parse', '--verify', '--quiet', `refs/remotes/origin/${chosen.base}`]).code !== 0) {
+    throw new Refusal('base-not-found', display`${baseMissingMessage(chosen)}`);
+  }
+}
+
 function cmdClose(ctx, values, positionals) {
-  const { 'session-id': sessionIdArg, check, json, base = 'main', forge: forgeFlag } = values;
+  const { 'session-id': sessionIdArg, check, json, base: baseFlag, forge: forgeFlag } = values;
   if (positionals.length !== 1) throw new Usage('close: exactly one session name is required');
   const [name] = positionals;
   if (forgeFlag !== undefined && !FORGES.includes(forgeFlag)) throw new Usage(`close: --forge is one of ${FORGES.join('|')}`);
+  requireBaseFlag('close', baseFlag);
   const adapter = requireAdapter(values);
   if (ctx.config.runner === 'tmux') requireTmux(ctx);
   if (!check && ctx.overrideActive && !ctx.testMode) {
@@ -1235,6 +1328,9 @@ function cmdClose(ctx, values, positionals) {
     return refuse(['facts-unreadable'], session);
   }
 
+  const chosenBase = closeBase(baseFlag, repo);
+  const { base } = chosenBase;
+  if (!validBranchName(base)) return refuse(['facts-unreadable'], session);
   const remote = git(ctx, ['-C', repo, 'config', '--get', 'remote.origin.url']);
   const deduced = remote.code === 0 ? forgeFromRemote(remote.out.trim()) : null;
   const isLocal = deduced !== null && deduced['forge'] === 'local';
@@ -1285,6 +1381,7 @@ function cmdClose(ctx, values, positionals) {
   }
   const outputs = {};
   for (const { key, argv } of commands) outputs[key] = execute(ctx, argv, { timeoutMs: 120_000 });
+  if (outputs['fetch']?.code === 0) requireBaseRef(ctx, repo, chosenBase);
   const facts = factsFromCollect(commands, outputs, { forge: deduced });
 
   const guard = closeGuard({
@@ -1513,10 +1610,11 @@ function cleanLines({ name, headline, confirmed, reasons, cost, gestures, notJud
 }
 
 function cmdCleanClose(ctx, values, positionals) {
-  const { 'session-id': sessionIdArg, confirm = false, json, base = 'main', forge: forgeFlag } = values;
+  const { 'session-id': sessionIdArg, confirm = false, json, base: baseFlag, forge: forgeFlag } = values;
   if (positionals.length !== 1) throw new Usage('close-and-clean: exactly one session name is required');
   const [name] = positionals;
   if (forgeFlag !== undefined && !FORGES.includes(forgeFlag)) throw new Usage(`close-and-clean: --forge is one of ${FORGES.join('|')}`);
+  requireBaseFlag('close-and-clean', baseFlag);
   const adapter = requireAdapter(values);
   if (confirm && ctx.overrideActive && !ctx.testMode) {
     err('Refused: a test override is set (MAGCC_SESSIONS_HARNESS_BIN or MAGCC_SESSIONS_SETTINGS) and MAGCC_SESSIONS_TEST=1 is not: nothing was stopped, removed or written.\n');
@@ -1564,6 +1662,8 @@ function cmdCleanClose(ctx, values, positionals) {
   const hookEntry = hookEntries.find((entry) => entry['sessionId'] === session['sessionId']);
   if (!repo || !launchPath || !launchedAt || hookEntry?.artifactsIncomplete === true) return refused();
 
+  const chosenBase = closeBase(baseFlag, repo);
+  const { base } = chosenBase;
   const remote = git(ctx, ['-C', repo, 'config', '--get', 'remote.origin.url']);
   const forge = remote.code === 0 ? forgeFromRemote(remote.out.trim()) : null;
   const isLocal = forge !== null && forge['forge'] === 'local';
@@ -1607,6 +1707,7 @@ function cmdCleanClose(ctx, values, positionals) {
     outputs[key] = execute(ctx, argv, { timeoutMs: 120_000 });
     if (key === 'fetch' && outputs[key].code !== 0) return refused(); // the facts are those of the remote as it is now
   }
+  requireBaseRef(ctx, repo, chosenBase);
   const status = outputs[`wt-status:${wt}`];
   if (status.code === 0) facts.clean = status.out.trim() === '';
   if (isLocal) facts.change = 'not-judged';

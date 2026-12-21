@@ -475,7 +475,8 @@ describe('launch: the command that is printed (no --confirm)', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(r.out, `${commandLine(expectedWords({ model: policyValue('tiers', 'anthropic', 'fast') }))}\n`);
     assert.equal(r.out.split('\n').length, 2, 'one line, ended by a newline');
-    for (const line of r.err.split('\n').filter(Boolean)) assert.match(line, /^warning: /);
+    // The dry run also says what the launch would provision in a worktree of a third-party repository.
+    for (const line of r.err.split('\n').filter(Boolean)) assert.match(line, /^(?:warning|would provision|would exclude): /);
     assert.equal(existsSync(registry), false, 'no journal, no folder');
     assert.deepEqual(callsTo('--bg'), []);
   });

@@ -13,7 +13,13 @@ Mode: $2 (`exec` if omitted; `dry-run` shows what would be dispatched and dispat
 
 You are the **orchestrator** of a plan's execution. This command is the comfortable path; the
 starting prompt at the end of the `.agent.md` file stays the portable path (a bare session, any
-harness) and is not replaced by it. The format reference is `docs/plan-format.md`.
+harness) and is not replaced by it.
+
+`<tool>` is the absolute path of the repository that carries `scripts/plan-graph.mjs` (the
+orchestrator tool; the current folder in its own repository, and in a third-party repository
+the clone named by the `node <tool>/scripts/sessions.mjs` commands of your launch prompt). The
+scripts and the format reference are read from it, never from the repository that holds the
+plan: the format reference is `<tool>/docs/plan-format.md`.
 
 **One fresh session per plan.** The summary table and the starting prompt are enough to resume;
 an orchestrator that piles up the context of several plans rereads all of it on every call.
@@ -21,7 +27,7 @@ Once agents are dispatched, **wait for their completion notification**; do not p
 
 ## 1. Validate
 
-Run `node scripts/plan-graph.mjs --json $1`. It prints one JSON object:
+Run `node <tool>/scripts/plan-graph.mjs --json $1`. It prints one JSON object:
 
 ```
 { ok, phases: [{ id, title, agent, tier, dependsOn, group }], levels, problems }

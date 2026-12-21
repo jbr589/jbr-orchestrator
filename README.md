@@ -254,6 +254,13 @@ harness. The repository of the launched session must carry the commands of jbr-o
 `/ask-can-close` included: they are emitted by `npm exec --no -- magcc build`. The plan the session works on
 must be a `.agent.md` file inside its worktree.
 
+**A repository that is not the tool's.** `launch --confirm` copies the commands, agents and hooks of the
+tool into the linked worktree it starts the session in, wires the hooks in the worktree's
+`.claude/settings.local.json` and keeps every copied file out of git (`info/exclude`). It never changes a
+file that exists: a clash is skipped with a `warning:` line. Without `--confirm` it lists what it would do on
+stderr. `close` and `close-and-clean` read the base branch from `.orchestrator/repository.json` when
+`--base` is not given. See `docs/session-registry.md` (`launch`, `close`).
+
 1. **Start the orchestrator session and name it** (for Claude Code, `claude -n <name>`). Set its
    address, which every launched session reads again when it writes a report:
 

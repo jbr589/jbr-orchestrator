@@ -7,6 +7,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-21
+
+jbr-orchestrator 0.9.1 compiles with `@jbr589/magcc` 0.4.1. It lets `sessions launch --confirm` provision
+the worktree of a repository that is not the tool's, and `close` read its base branch from the repository
+configuration.
+
+### Added
+
+- `sessions launch --confirm` provisions the linked worktree of a repository that is not the tool's: it copies
+  the commands, agents and hooks of the tool, wires the hooks in `.claude/settings.local.json` through
+  `${CLAUDE_PROJECT_DIR}`, and excludes every copied file through the common `info/exclude`. Nothing that
+  exists is changed (a clash is skipped with a warning), a symbolic link on the way is refused by name, and
+  the dry run lists what it would do on stderr. A file that git tracks but that the worktree lacks is skipped
+  with a warning, never written back.
+
+### Changed
+
+- `/plan-run` and `/plan-action` call `<tool>/scripts/plan-graph.mjs` and read `<tool>/docs/plan-format.md`,
+  so they work in a repository that has neither.
+- `close` and `close-and-clean` take the base branch from `baseBranch` of `.orchestrator/repository.json`
+  when `--base` is not given; a base that has no `origin/<base>` is refused as `base-not-found`, naming it,
+  instead of the opaque `facts-unreadable`. An empty `--base` is a usage error instead of a silent fallback to `main`.
+
 ## [0.9.0] - 2026-12-21
 
 jbr-orchestrator 0.9.0 compiles with `@jbr589/magcc` 0.4.1. It adds opt-in approval of an exact change

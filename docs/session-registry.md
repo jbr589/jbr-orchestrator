@@ -437,6 +437,36 @@ prints it as `sessionNumber`). The checks, each one a refusal when it fails:
 - with `--confirm`, an orchestrator address must be set (`orchestrator-not-set`), otherwise the
   reports would have no recipient.
 
+**Provisioning a worktree of a third-party repository.** The tool's commands, agents and hooks live in
+the repository of the tool, not in the repository of the session. With the Claude Code harness,
+`launch --confirm` therefore copies them into the linked worktree (never into the main checkout), unless
+the worktree belongs to the tool's own repository, which already carries them:
+
+- the files under `.claude/commands/`, `.claude/agents/` and `.claude/hooks/` (`hooks/lib/` included) of
+  the tool are copied to the same paths of the worktree, so that the session finds `/ask-can-close`;
+- the hooks are wired in `<worktree>/.claude/settings.local.json`, built from the tool's own
+  `.claude/settings.json`. Every command resolves its script through `${CLAUDE_PROJECT_DIR}`, so no
+  path of the workstation is written. A hook event outside the closed table (`SessionStart`,
+  `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd`, `Notification`,
+  `SubagentStop`, `PreCompact`), or a command that does not run a provisioned script, is dropped with a
+  `warning:` line;
+- every provisioned file gets its own line in the **common** `info/exclude` of the repository (one line per
+  file, never twice), so `git status` stays empty in every worktree and nothing is committed by mistake;
+- nothing that exists is ever changed. A target that exists with other bytes (a team command of the same
+  name, an existing `settings.local.json`) is skipped, with a line `warning: <path> already exists ...`;
+  the other files are still provisioned. A file that git tracks but that the worktree lacks (deleted,
+  sparse checkout, skip-worktree) is skipped the same way (`warning: <path> is tracked by git but missing
+  ...`) and never written back. A copy that differs from the tool's current file is skipped with a warning
+  and never refreshed: to provision it again, delete the copy. A second launch on the same worktree
+  changes nothing;
+- a symbolic link on the way to a target (the file itself, dangling or not, or `.claude/agents` and the
+  like), or an entry that is not a regular file or a folder, is refused with `provision-refused`: the
+  refusal names the path, nothing is written and nothing is launched;
+- without `--confirm`, the dry run lists what it would provision and exclude on stderr (`would provision:`,
+  `would exclude:`), refuses the same cases, and writes nothing. The single stdout line is unchanged.
+
+No configuration key is involved: the provisioned set is what the tool carries.
+
 The tool appends a **fixed suffix** to the prompt, in English, which makes the session economical
 for the orchestrator. In order, it tells the session to:
 
@@ -766,7 +796,10 @@ all of these hold:
 
 - the session is in the journal (a session outside it is never closable) and is not working or
   waiting for input;
-- its plan is `done` on `origin/<base>` (default `main`), after a `git fetch`;
+- its plan is `done` on `origin/<base>`, after a `git fetch`. The base is `--base`, else `baseBranch` of the
+  repository's `.orchestrator/repository.json` (read from the main checkout of the repository, not from the
+  linked worktree of the session), else `main`. An empty `--base` is a usage error. A base that came from the file or the default and
+  has no `origin/<base>` is refused as `base-not-found`, with a line that names it and where it came from;
 - no merge or pull request of the session is open;
 - every worktree and branch it can have left is clean and pushed, and its working branch is known;
 - a `closable` verdict was recorded by the session itself, and nothing newer than it (commit,
@@ -813,7 +846,8 @@ Other refusals: `ambiguous-target` (`--session-id` matches no session of that na
 node scripts/sessions.mjs close-and-clean <name> [--session-id S] [--confirm] [--json] [--base B] [--forge gh|glab|none]
 ```
 
-`close-and-clean` stops a session of the registry and then removes **its** worktree and **its** local
+`close-and-clean` takes its base the same way as `close` (`--base`, else `baseBranch` of the repository file, else
+`main`). It stops a session of the registry and then removes **its** worktree and **its** local
 branch, in one gesture. It is a guard of its own, **not** a layer on `close`: it asks for no verdict
 and no `done` plan, and it lets an `idle` session through, because it is meant for work that is
 already integrated, where only the tidying is left. It is the only command of the tool that deletes
