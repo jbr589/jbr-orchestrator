@@ -1,0 +1,11 @@
+id          = "question-asked"
+description = "Records, before the question tool of the harness runs, the questions that a session asks its human (session, headers and cleaned texts) in the questions/asked.jsonl file of the state folder, so that `sessions.mjs questions` and the monitor can say that a session waits for an answer. A sensor that never blocks."
+event       = "pre-tool"
+# The neutral selector of the question tool: it is translated at emission.
+match       = ["ask-user"]
+impl        = "impl/question-asked.mjs"
+# Nominal value of the closed vocabulary. This hook NEVER uses exit code 2: it always exits 0 and prints nothing.
+contract    = "block-on-exit-2"
+# Claude Code only. The body reads the shape of the payload of the question tool of that harness (`tool_input.questions`),
+# which no other target shares; the other targets keep the sessions tool but have no record of the questions they ask.
+targets     = ["claude-code"]

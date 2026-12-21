@@ -13,8 +13,11 @@
 import { parseArgs } from 'node:util';
 
 import { oneLine, readJournalLine, verdictDetail } from './forge-watch-core.mjs';
+import { deliveryRecipients } from './message-core.mjs';
 import { formatK } from './overview-core.mjs';
+import { questionKey, questionList } from './questions-core.mjs';
 import { orchestratorAddress } from './sessions-core.mjs';
+import { addressNames } from './thread-identity.mjs';
 
 /** Where the list of sessions comes from. */
 export const HARNESSES = Object.freeze(['claude-code', 'none']);
@@ -22,6 +25,8 @@ export const DEFAULTS = Object.freeze({ thresholdTokens: 200_000, windowSeconds:
 /** Time in milliseconds. */
 export const TIMING = Object.freeze({ listEveryMs: 20_000, passMs: 5_000, closedFreshMs: 60_000, closedSkewMs: 20_000 });
 export const WINDOW_MAX_SECONDS = 120;
+/** The messages sources: what is replayed when there is no cursor, when a delivery is given up, and the pause between two tries. */
+export const MESSAGES = Object.freeze({ replayMs: 24 * 60 * 60 * 1000, giveUpMs: 30 * 60 * 1000, retryMs: 30_000, textMax: 240 });
 const CURSOR_SCHEMA = 1;
 
 /** A bad command line: the message goes to stderr after `monitor: `, and the exit code is 2. */
@@ -69,10 +74,18 @@ export function readOptions(argv) {
 // ---------------------------------------------------------------------------------------------
 // The cursor: where the last pass stopped
 
-/** The cursor of a first pass: the position in the journal and the sessions known (`null` when the list is unknown). */
-export function newCursor({ ident = null, offset = 0, sessions = null } = {}) {
-  return { v: CURSOR_SCHEMA, journal: { ident, offset }, sessions };
+/**
+ * The cursor of a first pass: the position in the journal and the sessions known (`null` when the list is unknown). Three more
+ * members belong to the sources of the messages: `asked` (the position in the file of the questions, `null` for its start),
+ * `thread` (the position in the thread, `null` for its oldest line) and `pending` (the deliveries still being tried).
+ */
+export function newCursor({ ident = null, offset = 0, sessions = null, asked = null, thread = null, pending = [] } = {}) {
+  return { v: CURSOR_SCHEMA, journal: { ident, offset }, sessions, asked, thread, pending };
 }
+
+const validPosition = (value, key) => value === null || (isObj(value) && isStr(value[key]) && Number.isSafeInteger(value['offset']) && value['offset'] >= 0);
+const validPending = (item) => isObj(item) && isStr(item['id']) && isStr(item['ts']) && Number.isFinite(Date.parse(item['ts']))
+  && Array.isArray(item['to']) && item['to'].every(isStr) && (item['last'] === null || Number.isFinite(item['last']));
 
 const isSession = (value) => isObj(value) && isStr(value['sessionId']) && value['sessionId'] !== '' && isStr(value['name']);
 
@@ -96,11 +109,21 @@ export function readCursor(text) {
     && Number.isSafeInteger(journal['offset']) && journal['offset'] >= 0;
   if (!position) return bad('the position in the journal is not valid');
   if (sessions !== null && !(Array.isArray(sessions) && sessions.every(isSession))) return bad('the list of sessions is not valid');
+  // The members of the messages sources are optional: a cursor written before they existed is still valid.
+  const asked = parsed['asked'] ?? null;
+  const thread = parsed['thread'] ?? null;
+  const pending = parsed['pending'] ?? [];
+  if (!validPosition(asked, 'ident')) return bad('the position in the questions file is not valid');
+  if (!validPosition(thread, 'identity')) return bad('the position in the thread is not valid');
+  if (!(Array.isArray(pending) && pending.every(validPending))) return bad('the list of deliveries is not valid');
   return {
     cursor: newCursor({
       ident: journal['ident'],
       offset: journal['offset'],
       sessions: sessions === null ? null : sessions.map(({ sessionId, name }) => ({ sessionId, name })),
+      asked: asked === null ? null : { ident: asked['ident'], offset: asked['offset'] },
+      thread: thread === null ? null : { identity: thread['identity'], offset: thread['offset'] },
+      pending: pending.map(({ id, ts, to, last }) => ({ id, ts, to: [...to], last })),
     }),
     warning: null,
   };
@@ -180,12 +203,16 @@ export function decideWatcher(line, view) {
   const address = view === null ? null : view['orchestrator'];
   if (address !== null && value['subscriber'] !== address['name']) return { decision: { cause: 'WATCHER.other-subscriber', keep: false }, warnings };
   const { project, change, verdict, url } = value;
+  const detail = verdictDetail(value);
+  const message = verdict === 'merged' && value.action === 'arm'
+    ? `MERGED ${project} !${change} ${detail}`
+    : `WATCHER ${project} !${change} ${verdict} ${detail} ${url ?? '-'}`;
   return {
     decision: {
       cause: `WATCHER.${verdict}`,
       keep: true,
       group: 'WATCHER',
-      line: oneLine(`WATCHER ${project} !${change} ${verdict} ${verdictDetail(value)} ${url ?? '-'}`),
+      line: oneLine(message),
     },
     warnings,
   };
@@ -194,9 +221,9 @@ export function decideWatcher(line, view) {
 // ---------------------------------------------------------------------------------------------
 // The batch
 
-/** The lines of a batch (the ones that were kept): the watcher first, then OPENED, then CLOSED. */
+/** The lines of a batch (the ones that were kept): the watcher first, then OPENED, CLOSED, and the messages sources. */
 export function batchLines(kept) {
-  return ['WATCHER', 'OPENED', 'CLOSED'].flatMap((group) => kept.filter((item) => item['group'] === group).map((item) => item['line']));
+  return ['WATCHER', 'OPENED', 'CLOSED', 'QUESTION', 'MESSAGE', 'SIGNAL', 'DELIVERY-FAILED'].flatMap((group) => kept.filter((item) => item['group'] === group).map((item) => item['line']));
 }
 
 /** Adds one to the count of a cause. */
@@ -210,7 +237,103 @@ export function contextLine(tokens, thresholdTokens) {
   return `CONTEXT ${formatK(tokens)} (threshold ${formatK(thresholdTokens)})`;
 }
 
-/** The record of a batch in `batches.jsonl`: what was kept and what was left out, by cause. */
-export function batchRecord({ atMs, emitted, retained, dropped }) {
-  return { ts: new Date(atMs).toISOString(), emitted, retained, dropped };
+/**
+ * The record of a batch in `batches.jsonl`: what was kept and what was left out, by cause. `seen` (only when there is one) lists
+ * the keys of the entries of the messages sources that the batch printed: what a monitor that starts again does not print twice.
+ */
+export function batchRecord({ atMs, emitted, retained, dropped, seen = [] }) {
+  const record = { ts: new Date(atMs).toISOString(), emitted, retained, dropped };
+  if (seen.length > 0) record['seen'] = seen;
+  return record;
 }
+
+/** The keys that the batches of `batches.jsonl` printed (the text of the file; a line that is not a batch says nothing). */
+export function seenKeys(text) {
+  const keys = new Set();
+  if (!isStr(text)) return keys;
+  for (const raw of text.split('\n')) {
+    let value;
+    try { value = JSON.parse(raw); } catch { continue; }
+    if (isObj(value) && Array.isArray(value['seen'])) for (const key of value['seen']) if (isStr(key)) keys.add(key);
+  }
+  return keys;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The messages sources: questions, the thread, the deliveries
+
+const flat = (text) => oneLine(text).replace(/\s+/g, ' ').trim();
+const shorten = (text) => {
+  const letters = Array.from(flat(text));
+  return letters.length > MESSAGES.textMax ? `${letters.slice(0, MESSAGES.textMax - 1).join('')}\u2026` : letters.join('');
+};
+
+const recent = (ts, nowMs) => Number.isFinite(Date.parse(ts)) && nowMs - Date.parse(ts) < MESSAGES.replayMs;
+
+/**
+ * `QUESTION <name> \u2014 <header>` for each question that nobody answered, asked by an open session that the tool launched (never the
+ * orchestrator), in the last 24 hours, and not printed yet (`seen` holds the keys). `askedLines` is what is new in the questions file.
+ */
+export function decideQuestions({ askedLines, answeredLines, entries, nowMs, seen }) {
+  const decisions = [];
+  for (const item of questionList({ askedLines, answeredLines, entries }).reverse()) {
+    const key = questionKey(item);
+    if (!recent(item.ts, nowMs) || seen.has(key)) continue;
+    decisions.push({ cause: 'QUESTION', keep: true, group: 'QUESTION', key, line: `QUESTION ${shorten(item['name'])} \u2014 ${shorten(item.header)}` });
+  }
+  return decisions;
+}
+
+/**
+ * One line of the thread -> a decision, or `null`:
+ *   MESSAGE <from> (<name>) <id> \u2014 <text>   a MESSAGE whose recipients include S0
+ *   SIGNAL <kind> <from> (<name>) <id>          a BLOCKED or ERROR written by the model (a BLOCKED that a report wrote is not one)
+ * Lines older than 24 hours, and lines already printed, give `null`.
+ */
+export function decideThreadLine(record, { entries, nowMs, seen }) {
+  if (!isObj(record) || !recent(record['ts'], nowMs) || seen.has(`m:${record['id']}`) || seen.has(`s:${record['id']}`)) return null;
+  const names = addressNames(entries);
+  const who = `${record['from']} (${shorten(names[record['from']] ?? '?')})`;
+  if (record['kind'] === 'MESSAGE' && Array.isArray(record['to']) && record['to'].includes('S0')) {
+    return { cause: 'MESSAGE', keep: true, group: 'MESSAGE', key: `m:${record['id']}`, line: `MESSAGE ${who} ${record['id']} \u2014 ${shorten(record['body'] ?? '')}` };
+  }
+  if (record['writer'] === 'model' && (record['kind'] === 'BLOCKED' || record['kind'] === 'ERROR')) {
+    return { cause: 'SIGNAL', keep: true, group: 'SIGNAL', key: `s:${record['id']}`, line: `SIGNAL ${record['kind']} ${who} ${record['id']}` };
+  }
+  return null;
+}
+
+/**
+ * The delivery to start for a MESSAGE of the thread: `{ id, ts, to, last }` for its open OpenCode recipients, or `null` when it has
+ * none, is older than 24 hours, or was given up already (a `DELIVERY-FAILED` line was printed for each of them).
+ */
+export function pendingDelivery(record, { entries, nowMs, seen }) {
+  if (!isObj(record) || record['kind'] !== 'MESSAGE' || !recent(record['ts'], nowMs)) return null;
+  const to = deliveryRecipients(record, entries).filter(({ session }) => session !== null).map(({ address }) => address);
+  if (to.length === 0 || to.every((address) => seen.has(`d:${record['id']}:${address}`))) return null;
+  return { id: record['id'], ts: record['ts'], to, last: null };
+}
+
+/** May this delivery be tried now? Not twice within 30 seconds of the clock. */
+export const deliveryDue = (item, nowMs) => item['last'] === null || nowMs - item['last'] >= MESSAGES.retryMs;
+
+/**
+ * The outcome of one try of `sessions.mjs deliver --id <id> --json` -> `{ failed }`, the addresses still not reached. Exit 0 means
+ * all reached; otherwise the addresses that the answer lists as not delivered (an answer that cannot be read: all of them).
+ */
+export function deliveryOutcome(item, { code, out }) {
+  if (code === 0) return { failed: [] };
+  let results = null;
+  try { results = JSON.parse(out)?.['results']; } catch { /* The answer is not JSON: every address stays failed. */ }
+  if (!Array.isArray(results)) return { failed: [...item['to']] };
+  const failed = results.filter((result) => isObj(result) && result['delivered'] !== true && result['reason'] !== 'already-delivered').map((result) => result['address']).filter(isStr);
+  return { failed: failed.length > 0 ? failed : [...item['to']] };
+}
+
+/** Is it time to give up the delivery? 30 minutes after the message. */
+export const deliveryExpired = (item, nowMs) => nowMs - Date.parse(item['ts']) >= MESSAGES.giveUpMs;
+
+/** The decision for an address that could not be reached: `DELIVERY-FAILED <address> <id>`. */
+export const deliveryFailed = (address, id) => ({
+  cause: 'DELIVERY-FAILED', keep: true, group: 'DELIVERY-FAILED', key: `d:${id}:${address}`, line: `DELIVERY-FAILED ${address} ${id}`,
+});

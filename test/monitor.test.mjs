@@ -347,6 +347,10 @@ describe('what the watcher says', () => {
     appendTo(paths().journal, [verdict({ id: 'w-00000001', change: 7 }), verdict({ id: 'w-00000002', change: 8, verdict: 'closed', sha: null })]);
     assert.equal(run(['--once']).out, `${MERGED_LINE}\nWATCHER team/tool !8 closed - ${MR_URL}\n`);
   });
+  it('prints MERGED instead of WATCHER for an approval that merged', () => {
+    assert.equal(printed({ action: 'arm' }), `MERGED team/tool !7 ${MERGE.slice(0, 8)}\n`);
+    assert.equal(run(['--once']).out, '', 'the approval is emitted only once');
+  });
   it('leaves out a verdict that is for another subscriber', () => {
     assert.equal(printed({}, 'SOMEONE-ELSE'), '');
     appendTo(paths().journal, [verdict({ id: 'w-00000003', subscriber: 'SOMEONE-ELSE' }), verdict({ id: 'w-00000004' })]);

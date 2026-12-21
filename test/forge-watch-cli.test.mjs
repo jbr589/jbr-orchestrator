@@ -42,7 +42,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 // Replay: MAGCC_JUDGE_SCRIPT=<file> judges another implementation of the command (a throw-away reference, for instance).
@@ -169,14 +169,14 @@ function setRoutes(tool, routes) {
   writeFileSync(routesFile(tool), JSON.stringify(routes));
 }
 const WRITING = ['-X', '--method', '-f', '-F', '--field', '--raw-field', '--input', 'merge'];
-/** The arguments of every call to a fake program; every call is also checked to be a read. */
+/** The arguments of every call made by the legacy commands, all of which must remain reads. */
 function calls(tool) {
   const file = join(binDir, `${tool}.log`);
   const list = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
   for (const args of list) {
     assert.equal(args[0], 'api', 'only `api` is ever run');
     for (const item of args) {
-      assert.ok(!WRITING.includes(item), `${JSON.stringify(item)} would write (${JSON.stringify(args)})`);
+      assert.ok(!WRITING.includes(item), `a command without approval would write (${JSON.stringify(args)})`);
       assert.ok(!/^--(method|field|raw-field|input)=/.test(item), `${JSON.stringify(item)} would write`);
     }
   }
@@ -657,12 +657,18 @@ describe('serve: one round', () => {
     assert.equal(waited.out, `WATCHER merged team/tool !7 ${MERGE.slice(0, 8)} ${MR_URL}\n`);
     assert.equal(calls('glab').length, 1, 'wait asked nobody');
   });
-  it('a merge request that is still going gets no verdict; `--rounds 2` makes two rounds, one request each', () => {
+  it('a merge request that is still going gets no verdict; `--rounds 2` makes two rounds, one change read each', () => {
     subscribe();
     mrRoute(running());
     const r = run(['serve', '--rounds', '2', '--interval', '7'], { env: quick });
     assert.equal(r.code, 0, r.err);
-    assert.equal(calls('glab').length, 2);
+    // `calls()` has already rejected any write. Per round: exactly one read of the change, plus at
+    // most one read of the pipeline jobs (feeds the progress event stream), nothing else.
+    const endpoints = endpointsOf('glab');
+    const jobsReads = endpoints.filter((endpoint) => /^projects\/team%2Ftool\/pipelines\/\d+\/jobs\?/.test(endpoint));
+    assert.equal(endpoints.filter((endpoint) => endpoint === MR_ENDPOINT).length, 2);
+    assert.ok(jobsReads.length <= 2, `at most one pipeline-jobs read per round (${JSON.stringify(jobsReads)})`);
+    assert.equal(endpoints.length, 2 + jobsReads.length, `only change and pipeline-jobs reads (${JSON.stringify(endpoints)})`);
     assert.deepEqual(linesOf(paths().journal), []);
   });
   it('a verdict is written once: another run does not ask again and adds nothing', () => {
@@ -829,13 +835,17 @@ describe('serve: the rhythm and the heartbeat', () => {
     const r = serveOnce();
     assert.equal(r.code, 0, r.err);
     const beat = beatOf();
-    assert.deepEqual(Object.keys(beat).sort(), ['next', 'pid', 'state', 'ts', 'v']);
+    assert.deepEqual(Object.keys(beat).sort(), ['codeRoot', 'next', 'pid', 'startedAt', 'state', 'ts', 'v']);
     assert.equal(beat['v'], 1);
     assert.equal(beat['state'], 'ok');
     assert.equal(beat['pid'], r['pid']);
     assert.match(beat['ts'], ISO);
     assert.match(beat['next'], ISO);
     assert.equal(gapMs(beat), 7_000);
+    assert.match(beat['startedAt'], ISO);
+    assert.ok(new Date(beat['startedAt']).getTime() <= new Date(beat['ts']).getTime(), 'the daemon started no later than the beat');
+    assert.equal(typeof beat['codeRoot'], 'string');
+    assert.ok(isAbsolute(beat['codeRoot']), `codeRoot is an absolute path (${beat['codeRoot']})`);
     assert.ok(Math.abs(new Date(beat['ts']).getTime() - new Date().getTime()) < 120_000);
     assert.equal(mode(paths().heartbeat), 0o600);
     assert.deepEqual(readdirSync(paths().dir).filter((name) => name.endsWith('.tmp')), []);

@@ -10,6 +10,16 @@ import { basename, join, isAbsolute } from 'node:path';
 export const id = 'claude-code';
 export const provider = 'anthropic';
 
+/** Identity supplied by the harness to commands run by the current session. */
+export function callerSessionId(env) {
+  try {
+    const value = env?.CLAUDE_CODE_SESSION_ID;
+    return typeof value === 'string' && !CONTROL_RE.test(value) ? value.trim() || null : null;
+  } catch {
+    return null;
+  }
+}
+
 // Written in pieces: in one piece the name would read as a dotted host name.
 const LOCAL_SETTINGS = ['settings', 'local', 'json'].join('.');
 

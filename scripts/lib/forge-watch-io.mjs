@@ -11,29 +11,32 @@
 //   stdout, stderr: { write(text) }                    signal: an AbortSignal that asks the daemon to stop
 // The time and the sleeping come from `deps`: no clock and no timer is touched here.
 //
-// The forge is only ever READ: the adapters build `api` calls with no method, no field and no input.
-
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFile, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { appendFile, mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
 import {
   EXIT, FORGES, LIMITS, UNTIL,
-  activeSubscriptions, classifyHttp, expired, isSubscriber, oneLine, projectFitsForge, readHeartbeat, readHttpResponse,
-  readJournalLine, readJsonl, readSubscriptionLine, roundDelay, silenceCause, validateChange, validateHost, waitLine,
+  activeSubscriptions, approvalBySession, approvalFailure, approvalStep, classifyHttp, expired, isSha, isSubscriber, oneLine,
+  projectFitsForge, readActionLine, readEventLine, readHeartbeat, readHttpResponse, readJournalLine, readJsonl, readSubscriptionLine,
+  roundDelay, sameObservation, silenceCause, terminalEvent, validateChange, validateHost, waitLine,
 } from './forge-watch-core.mjs';
 import * as ghAdapter from './forge/gh.mjs';
 import * as glabAdapter from './forge/glab.mjs';
-import { forgeFromRemote } from './sessions-core.mjs';
+import { readForgeConfig, readRepositoryConfig } from './forge-config-io.mjs';
+import { forgeFromRemote, journalPath, orchestratorAddress, parseJournal } from './sessions-core.mjs';
 import { statePaths } from './state-dir.mjs';
 
 export const USAGE = `usage: forge-watch <command>
-  serve [--interval <seconds>] [--rounds <n>]
+  serve [--interval <seconds>] [--rounds <n>] [--config <path>]
   subscribe (--repo <path> | --forge gh|glab --host <host> --project <path>) --change <n> --until merged --subscriber <name>
+  approve (--repo <path> | --forge gh|glab --host <host> --project <path>) --change <n> --sha <sha> [--subscriber <name>] [--config <path>]
+  arm (--repo <path> | --forge gh|glab --host <host> --project <path>) --change <n> [--subscriber <name>] [--config <path>]
   wait <id> [--json]
   list [--json]
   remove <id>
+  unit --print
 `;
 
 const ADAPTERS = new Map([['glab', glabAdapter], ['gh', ghAdapter]]);
@@ -44,6 +47,10 @@ const LAST_VERDICTS = 20;
 const { pid: ownPid } = process;
 
 const iso = (ms) => new Date(ms).toISOString();
+const watchKey = ({ forge, host, project, change }) => [forge, host, project, change].join('\0');
+const eventKey = ({ project, change }) => [project, change].join('\0');
+const eventTarget = ({ forge, host, project, change }) => ({ forge, host, project, change });
+const ROTATE_EVENTS_AT = 1024 * 1024;
 
 // ---------------------------------------------------------------------------------------------
 // Small tools
@@ -91,12 +98,12 @@ export function sayOnce(deps, warnings, seen) {
 }
 
 /** Adds one line (a JSON object) to a file that only grows. The folder is 0700, the file 0600, a link is followed. */
-export async function appendJsonLine(path, object) {
+export async function appendJsonLine(path, object, { flush = false } = {}) {
   const line = JSON.stringify(object);
   const size = Buffer.byteLength(line);
   if (size > LIMITS.lineMaxBytes) throw new Error(`a line of ${size} bytes (more than ${LIMITS.lineMaxBytes}) is not written`);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await appendFile(path, `${line}\n`, { mode: 0o600 });
+  await appendFile(path, `${line}\n`, { mode: 0o600, flush });
 }
 
 /** Replaces a file: the text is written aside, then renamed over it. A link at that path is replaced, its target is not touched. */
@@ -230,18 +237,163 @@ async function readPages(deps, seen, adapter, step) {
   return { ok: true, items };
 }
 
+async function performGesture(adapter, gesture, target, deps, seen) {
+  const argv = gesture === 'arm' ? adapter.armArgv(target) : adapter.mergeArgv(target);
+  const { response } = await ask(deps, argv, seen);
+  const http = response?.status ?? null;
+  const readBack = await ask(deps, adapter.changeArgv(target), seen);
+  const body = readBack.classified.kind === 'ok' ? readBack.response.body : null;
+  const confirmed = adapter.gestureConfirmed(gesture, body, target.sha);
+  const result = http === null || http < 200 || http >= 300 ? 'refused' : confirmed ? 'ok' : 'unconfirmed';
+  return { http, body, result, confirmed };
+}
+
+async function readActions(paths, deps, seen) {
+  const file = join(paths.forgeWatchDir, 'actions.jsonl');
+  const text = await readText(file);
+  const { values, warnings } = readJsonl(text, readActionLine);
+  sayOnce(deps, warnings, seen);
+  if (text && !text.endsWith('\n')) await appendFile(file, '\n', { mode: 0o600, flush: true });
+  const histories = new Map();
+  for (const action of values) {
+    if (!histories.has(action.id)) histories.set(action.id, []);
+    histories.get(action.id).push(action);
+  }
+  return { file, histories };
+}
+
+function readTrackingLine(line) {
+  const parsed = readEventLine(line);
+  if (!parsed.value) return parsed;
+  const { forge, host } = JSON.parse(line);
+  if (!FORGES.includes(forge) || !validateHost(host) || !projectFitsForge(forge, parsed.value.project)) {
+    return { value: null, warnings: ['warning: invalid target in tracking.jsonl, line dropped'] };
+  }
+  return { value: { target: { forge, host, project: parsed.value.project, change: parsed.value.change }, event: parsed.value }, warnings: [] };
+}
+
+async function loadTracking(paths, deps, seen) {
+  const file = join(paths.forgeWatchDir, 'events.jsonl');
+  const checkpoint = join(paths.forgeWatchDir, 'tracking.jsonl');
+  const [stored, text, subscriptions] = await Promise.all([
+    readText(checkpoint), readText(file), readText(paths.subscriptions),
+  ]);
+  const saved = readJsonl(stored, readTrackingLine);
+  const events = readJsonl(text, readEventLine);
+  const { values: subs } = readJsonl(subscriptions, readSubscriptionLine);
+  sayOnce(deps, [...saved.warnings, ...events.warnings], seen);
+  const last = new Map(saved.values.map((entry) => [watchKey(entry.target), entry]));
+  const targets = new Map();
+  for (const target of [...saved.values.map((entry) => entry.target), ...subs.filter(({ evt }) => evt === 'subscribe').map(eventTarget)]) {
+    const key = eventKey(target);
+    if (!targets.has(key)) targets.set(key, new Map());
+    targets.get(key).set(watchKey(target), target);
+  }
+  // Recover an event appended just before a stop. A public line has no host; replay only when its target is identifiable.
+  for (const event of events.values) {
+    const candidates = [...(targets.get(eventKey(event))?.values() ?? [])];
+    const matching = candidates.length > 1 && event.url ? candidates.filter(({ host }) => {
+      try { return new URL(event.url).hostname.toLowerCase() === host.toLowerCase(); } catch { return false; }
+    }) : candidates;
+    if (matching.length !== 1) continue;
+    const [target] = matching;
+    const key = watchKey(target);
+    const previous = last.get(key)?.event;
+    if (!previous || Date.parse(event.ts) > Date.parse(previous.ts)) last.set(key, { target, event });
+  }
+  // A killed writer can leave a partial line; keep the next append independent of it.
+  if (text && !text.endsWith('\n')) await appendFile(file, '\n', { mode: 0o600 });
+  return { file, checkpoint, last, dirty: false, retryProgressAt: 0 };
+}
+
+async function recordEvent(tracking, deps, seen, adapter, target, observation) {
+  const key = watchKey(target);
+  const last = tracking.last.get(key)?.event;
+  const { event, warnings } = adapter.observe({ ts: iso(deps.clock()), ...target, ...observation, last });
+  sayOnce(deps, warnings, seen);
+  if (!event || sameObservation(last, event)) return;
+  if (Buffer.byteLength(`${JSON.stringify(event)}\n`) >= LIMITS.lineMaxBytes) {
+    sayOnce(deps, ['warning: event line is 4 KiB or larger, dropped'], seen);
+    return;
+  }
+  try {
+    await appendJsonLine(tracking.file, event);
+  } catch (error) {
+    sayOnce(deps, [`warning: could not append watcher event (${error.message})`], seen);
+    return;
+  }
+  tracking.last.set(key, { target, event });
+  tracking.dirty = true;
+}
+
+async function saveTracking(tracking) {
+  const size = await stat(tracking.file).then(({ size }) => size, (error) => {
+    if (error.code === 'ENOENT') return 0;
+    throw error;
+  });
+  if (tracking.dirty || size >= ROTATE_EVENTS_AT) {
+    const lines = [...tracking.last.values()].map(({ target: { forge, host }, event }) => `${JSON.stringify({ forge, host, ...event })}\n`);
+    await replaceFile(tracking.checkpoint, lines.join(''));
+    tracking.dirty = false;
+  }
+  if (size >= ROTATE_EVENTS_AT) {
+    const bytes = await readFile(tracking.file);
+    const end = bytes.indexOf(0x0a, Math.ceil(bytes.length * 3 / 4) - 1);
+    await replaceFile(tracking.file, end === -1 ? '' : bytes.subarray(end + 1));
+  }
+}
+
+async function judgeApproval({ adapter, body, target, subscription, options, deps, seen, actions, log, canWrite }) {
+  const { sha, id, until } = subscription;
+  const url = adapter.changeUrl?.(body);
+  const current = await configFor(options, deps);
+  if (current.error) sayOnce(deps, [`warning: ${current.error}`], seen);
+  if (!adapter.armArgv || !current.config || !armingAllowed(current.config, target.host)) {
+    return { found: approvalFailure('arming-disabled', sha, url) };
+  }
+  if (adapter.changeState(body) !== 'opened' || !isSha(adapter.changeHead(body))) return {};
+  const history = (actions.histories.get(id) ?? []).filter((entry) => entry.sha === sha);
+  const step = approvalStep({ sha, url, pipeline: adapter.currentPipeline(body), armed: adapter.armed(body), actions: history });
+  if (step.terminal) return { found: step };
+  const { observation, gesture } = step;
+  if (observation) await log(subscription, observation, observation === 'no-pipeline' ? 'absent' : 'seen');
+  if (!gesture || !canWrite || deps.signal?.aborted) return {};
+  if (adapter.draft(body)) {
+    await log(subscription, gesture, 'draft');
+    return {};
+  }
+
+  await log(subscription, gesture, 'attempted');
+  const result = await performGesture(adapter, gesture, { ...target, sha }, deps, seen);
+  await log(subscription, gesture, result.result, result.http);
+  return { wrote: true, found: result.confirmed ? adapter.judge({ until, body: result.body }) : undefined, body: result.body };
+}
+
 /** One round of the daemon. Gives `{ outcome: 'ok' | 'backoff' | 'auth', retryAfterMs }`. */
-async function oneRound(paths, deps, seen, beginRound) {
+async function oneRound(paths, deps, seen, beginRound, options, tracking) {
   const startMs = deps.clock();
   const { subscriptions, journal } = await readState(paths, deps, seen);
   const groups = new Map();
   for (const subscription of activeSubscriptions(subscriptions, journal)) {
-    const { forge, host, project, change } = subscription;
-    const key = [forge, host, project, change].join('\u0000');
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(subscription);
+    const key = watchKey(subscription);
+    if (!groups.has(key)) groups.set(key, { target: eventTarget(subscription), members: [] });
+    groups.get(key).members.push(subscription);
+  }
+  for (const [key, { target, event }] of tracking.last) {
+    if (groups.has(key)) continue;
+    if (expired(event, startMs)) {
+      tracking.last.delete(key);
+      tracking.dirty = true;
+    } else if (!terminalEvent(event)) {
+      groups.set(key, { target, members: [] });
+    }
   }
   await beginRound(groups.size);
+  const actions = [...groups.values()].some(({ members }) => members.some(({ action }) => action === 'arm'))
+    ? await readActions(paths, deps, seen) : null;
+  const log = async ({ id, sha }, gesture, result, http = null) => {
+    await appendJsonLine(actions.file, { v: 1, ts: iso(deps.clock()), id, gesture, result, sha, http }, { flush: gesture === 'arm' || gesture === 'merge' });
+  };
 
   let outcome = 'ok';
   let retryAfterMs = null;
@@ -250,15 +402,16 @@ async function oneRound(paths, deps, seen, beginRound) {
     if (typeof delayMs === 'number') retryAfterMs = Math.max(retryAfterMs ?? 0, delayMs);
   };
   const judged = async (subscription, found) => {
-    const { id, forge, host, project, change, until, subscriber } = subscription;
+    const { id, forge, host, project, change, until, subscriber, action } = subscription;
     await appendJsonLine(paths.journal, {
       v: 1, ts: iso(deps.clock()), id, forge, host, project, change, until, subscriber,
+      ...(action ? { action } : {}),
       verdict: found['verdict'], cause: found['cause'] ?? null, sha: found['sha'] ?? null, url: found['url'] ?? null, job: found['job'] ?? null,
     });
   };
 
-  for (const members of groups.values()) {
-    const [{ forge, host, project, change }] = members;
+  for (const { target, members } of groups.values()) {
+    const { forge, host, project, change } = target;
     try {
       let remaining = members;
       if (outcome !== 'auth') {
@@ -268,24 +421,56 @@ async function oneRound(paths, deps, seen, beginRound) {
         const { kind, delayMs } = classified;
         if (kind === 'ok') {
           const body = response['body'];
+          const pastHead = new Set();
+          for (const subscription of remaining) {
+            if (subscription.action !== 'arm' || adapter.changeState?.(body) !== 'opened') continue;
+            const head = adapter.changeHead(body);
+            if (isSha(head) && head.toLowerCase() !== subscription.sha.toLowerCase()) {
+              await judged(subscription, approvalFailure('head-changed', head, adapter.changeUrl(body)));
+              pastHead.add(subscription.id);
+            }
+          }
+          remaining = remaining.filter(({ id }) => !pastHead.has(id));
           const lists = {};
           let postponed = false;
+          let incomplete = false;
           for (const step of detailPlan({ host, project, body })) {
             const read = await readPages(deps, seen, adapter, step);
             if (read['ok']) {
               lists[step['key']] = read['items'];
             } else if (read['kind'] === 'backoff') {
+              incomplete = true;
               postponed = true;
               back('backoff', read['delayMs']);
             } else {
+              incomplete = true;
               sayOnce(deps, [`warning: ${step['label']} cannot be read (${read['kind']}), verdict without that detail`], seen);
             }
           }
+          const progress = adapter.progressPlan?.({ host, project, body });
+          if (progress && startMs >= tracking.retryProgressAt) {
+            const read = await readPages(deps, seen, adapter, progress);
+            if (read.ok) lists[progress.key] = read.items;
+            else if (read.kind === 'backoff' || read.kind === 'auth') {
+              tracking.retryProgressAt = startMs + (read.delayMs ?? LIMITS.backoffMaxMs);
+            }
+          }
+          await recordEvent(tracking, deps, seen, adapter, target, { body, ...lists, incomplete });
           if (!postponed) {
             const undecided = [];
+            let wrote = false;
             for (const subscription of remaining) {
-              const found = judge({ until: subscription['until'], body, ...lists });
+              const { until, action } = subscription;
+              let found = judge({ until, body, ...lists });
               sayOnce(deps, found['warnings'], seen);
+              if (!found.terminal && action === 'arm') {
+                const approval = await judgeApproval({ adapter, body, target, subscription, options, deps, seen, actions, log, canWrite: !wrote });
+                found = approval.found ?? found;
+                wrote ||= approval.wrote === true;
+                if (approval.found?.verdict === 'merged') {
+                  await recordEvent(tracking, deps, seen, adapter, target, { body: approval.body });
+                }
+              }
               if (found['terminal']) await judged(subscription, found);
               else undecided.push(subscription);
             }
@@ -309,6 +494,7 @@ async function oneRound(paths, deps, seen, beginRound) {
       sayOnce(deps, [`warning: ${project} !${change} failed (${error['message']}), next one`], seen);
     }
   }
+  await saveTracking(tracking);
   return { outcome, retryAfterMs };
 }
 
@@ -318,6 +504,9 @@ async function oneRound(paths, deps, seen, beginRound) {
  * a heartbeat at the start and at the end of every round. Gives the exit code.
  */
 export async function serve(options, deps) {
+  const startedAt = iso(deps.clock());
+  const { error } = await configFor(options, deps);
+  if (error) return refuse(deps, error);
   const paths = pathsOrSay(deps);
   if (paths === null) return EXIT.NEGATIVE;
   const intervalMs = options['intervalMs'] ?? LIMITS.intervalMs;
@@ -331,7 +520,7 @@ export async function serve(options, deps) {
   const beat = (state, waitMs) => {
     const at = deps.clock();
     return replaceFile(paths.heartbeat, `${JSON.stringify({
-      v: 1, ts: iso(at), next: iso(at + waitMs), state, pid: ownPid,
+      v: 1, ts: iso(at), next: iso(at + waitMs), state, pid: ownPid, startedAt, codeRoot: deps.codeRoot,
     })}\n`);
   };
   // The heartbeat of the start of a round covers a round of several calls (30 s each, about three per change). A round
@@ -340,10 +529,11 @@ export async function serve(options, deps) {
     if (changes > 0) await beat(lastState, 3 * LIMITS.intervalMs * changes + LIMITS.toleranceMs);
   };
   try {
+    const tracking = await loadTracking(paths, deps, seen);
     for (let round = 1; !deps.signal?.aborted; round += 1) {
       let result;
       try {
-        result = await oneRound(paths, deps, seen, beginRound);
+        result = await oneRound(paths, deps, seen, beginRound, options, tracking);
       } catch (error) {
         sayOnce(deps, [`warning: round failed (${error['message']}), another try after a backoff`], seen);
         result = { outcome: 'backoff', retryAfterMs: null };
@@ -377,45 +567,49 @@ async function targetFromRepo(repo, deps) {
   return { forge: 'glab', host: found['host'], project: found['path'] };
 }
 
-const sameTarget = (a, b) => ['forge', 'host', 'project', 'change', 'until', 'subscriber'].every((field) => a[field] === b[field]);
+const sameTarget = (a, b) => ['forge', 'host', 'project', 'change', 'until', 'subscriber', 'action', 'sha']
+  .every((field) => a[field] === b[field]);
 
-/**
- * Records a subscription and prints its id. `options` = the flags as given: { repo, forge, host, project, change, until,
- * subscriber }. The same subscription gives the same id; a new id is given once the first one has its verdict (or is
- * removed). A usage error writes nothing.
- */
-export async function subscribe(options, deps) {
-  const { repo, forge: forgeFlag, host: hostFlag, project: projectFlag, change: changeFlag, until, subscriber } = options;
+async function watchTarget(options, deps, { requireHost = true } = {}) {
+  const { repo, forge: forgeFlag, host: hostFlag, project: projectFlag, change: changeFlag } = options;
   if (repo !== undefined && (forgeFlag !== undefined || hostFlag !== undefined || projectFlag !== undefined)) {
-    return usageError(deps, '--repo cannot be given with --forge, --host or --project');
+    return { problem: '--repo cannot be given with --forge, --host or --project' };
   }
-  if (repo === undefined && forgeFlag === undefined) return usageError(deps, 'a target is needed: --repo, or --forge with --host and --project');
+  if (repo === undefined && forgeFlag === undefined) return { problem: 'a target is needed: --repo, or --forge with --host and --project' };
   const change = typeof changeFlag === 'string' && /^\d+$/.test(changeFlag) ? Number(changeFlag) : Number.NaN;
-  if (!validateChange(change)) return usageError(deps, '--change needs a whole number of 1 or more');
-  if (!UNTIL.includes(until)) return usageError(deps, `--until needs one of: ${UNTIL.join(', ')}`);
-  if (!isSubscriber(subscriber)) return usageError(deps, '--subscriber needs 1 to 64 characters, no control character');
+  if (!validateChange(change)) return { problem: '--change needs a whole number of 1 or more' };
 
-  let watched;
   if (repo !== undefined) {
-    watched = await targetFromRepo(repo, deps);
-    if (watched['problem'] !== undefined) return usageError(deps, watched['problem']);
-  } else {
-    if (!FORGES.includes(forgeFlag)) return usageError(deps, `--forge needs one of: ${FORGES.join(', ')} (there is no forge to ask for a local remote)`);
-    if (hostFlag === undefined && forgeFlag === 'glab') return usageError(deps, '--host is needed for glab: there is no default host');
-    const host = hostFlag ?? PUBLIC_HOST;
-    if (!validateHost(host)) return usageError(deps, '--host needs a host name');
-    if (!projectFitsForge(forgeFlag, projectFlag)) return usageError(deps, '--project needs <group>/<project> (an owner and a repository for gh)');
-    watched = { forge: forgeFlag, host, project: projectFlag };
+    const target = await targetFromRepo(repo, deps);
+    return target.problem ? target : { target: { ...target, change } };
   }
+  if (!FORGES.includes(forgeFlag)) return { problem: `--forge needs one of: ${FORGES.join(', ')} (there is no forge to ask for a local remote)` };
+  if (hostFlag === undefined && (requireHost || forgeFlag === 'glab')) return { problem: '--host is needed: there is no default host' };
+  const host = hostFlag ?? PUBLIC_HOST;
+  if (!validateHost(host)) return { problem: '--host needs a host name' };
+  if (!projectFitsForge(forgeFlag, projectFlag)) return { problem: '--project needs <group>/<project> (an owner and a repository for gh)' };
+  return { target: { forge: forgeFlag, host: host.toLowerCase(), project: projectFlag, change } };
+}
 
-  const paths = pathsOrSay(deps);
-  if (paths === null) return EXIT.NEGATIVE;
-  const wanted = { ...watched, change, until, subscriber };
+const sameChange = (a, b) => ['forge', 'host', 'project', 'change', 'subscriber'].every((field) => a[field] === b[field]);
+
+async function recordSubscription(paths, deps, wanted) {
   const state = await readState(paths, deps, new Set());
-  const existing = activeSubscriptions(state['subscriptions'], state['journal']).find((entry) => sameTarget(entry, wanted));
+  const active = activeSubscriptions(state['subscriptions'], state['journal']);
+  // An approval replaces the plain subscription of the same change and subscriber: the plain one is retired,
+  // so the merge gives one terminal verdict (never a second `merged` next to the approved one).
+  const retirePlain = async () => {
+    if (wanted['action'] !== 'arm') return;
+    for (const entry of active) {
+      if (entry['action'] === undefined && sameChange(entry, wanted)) {
+        await appendJsonLine(paths.subscriptions, { v: 1, evt: 'remove', ts: iso(deps.clock()), id: entry['id'] });
+      }
+    }
+  };
+  const existing = active.find((entry) => sameTarget(entry, wanted));
   if (existing) {
-    deps.stdout.write(`${existing['id']}\n`);
-    return EXIT.OK;
+    await retirePlain();
+    return existing.id;
   }
   const known = new Set([...state['subscriptions'], ...state['journal']].map((entry) => entry['id']));
   let id;
@@ -423,7 +617,110 @@ export async function subscribe(options, deps) {
     id = `w-${randomBytes(4).toString('hex')}`;
   } while (known.has(id));
   await appendJsonLine(paths.subscriptions, { v: 1, evt: 'subscribe', ts: iso(deps.clock()), id, ...wanted });
+  await retirePlain();
+  return id;
+}
+
+export async function subscribe(options, deps) {
+  const { until, subscriber } = options;
+  if (!UNTIL.includes(until)) return usageError(deps, `--until needs one of: ${UNTIL.join(', ')}`);
+  if (!isSubscriber(subscriber)) return usageError(deps, '--subscriber needs 1 to 64 characters, no control character');
+  const { target, problem } = await watchTarget(options, deps, { requireHost: false });
+  if (problem) return usageError(deps, problem);
+  const paths = pathsOrSay(deps);
+  if (paths === null) return EXIT.NEGATIVE;
+  const id = await recordSubscription(paths, deps, { ...target, until, subscriber });
   deps.stdout.write(`${id}\n`);
+  return EXIT.OK;
+}
+
+function refuse(deps, reason) {
+  deps.stderr.write(`forge-watch: ${oneLine(reason)}\n`);
+  return EXIT.NEGATIVE;
+}
+
+const configFor = (options, deps) => readForgeConfig(options.config, deps.env ?? {}, deps.stateEnv.HOME);
+const armingAllowed = (config, host) => config.arming?.hosts?.some((entry) => entry.toLowerCase() === host.toLowerCase()) === true;
+
+async function warnIfStale(paths, deps) {
+  try {
+    const { value } = readHeartbeat(await readText(paths.heartbeat));
+    if (!value?.codeRoot) return;
+    const files = ['forge-watch.mjs', 'lib/forge-watch-io.mjs', 'lib/forge-watch-core.mjs', 'lib/forge/glab.mjs'];
+    const info = await Promise.all(files.map((file) => stat(join(value.codeRoot, file))));
+    if (info.some(({ mtimeMs }) => mtimeMs > Date.parse(value.startedAt))) {
+      deps.stderr.write('warning: watcher code has been modified since startup; restart the daemon\n');
+    }
+  } catch {
+    // Code identity is advisory; it cannot veto an approval.
+  }
+}
+
+export async function approveOrArm(command, options, deps) {
+  if (command === 'approve' && !isSha(options.sha)) return usageError(deps, '--sha needs a full 40-digit hexadecimal commit SHA');
+  if (options.subscriber !== undefined && !isSubscriber(options.subscriber)) {
+    return usageError(deps, '--subscriber needs 1 to 64 characters, no control character');
+  }
+  const { config, error } = await configFor(options, deps);
+  if (error) return refuse(deps, error);
+  const { target, problem } = await watchTarget(options, deps);
+  if (problem) return usageError(deps, problem);
+  const adapter = ADAPTERS.get(target.forge);
+  if (!adapter.armArgv) return refuse(deps, 'arming-not-supported');
+  if (!armingAllowed(config, target.host)) return refuse(deps, 'arming-disabled');
+  const approvedBy = deps.callerSessionId ?? null;
+  let entries;
+  try {
+    const dir = deps.env?.MAGCC_SESSIONS_DIR || join(deps.stateEnv.HOME, '.magcc', 'sessions');
+    const journal = parseJournal(await readText(journalPath(dir)));
+    if (journal.warnings.length > 0) return refuse(deps, 'registry-unreadable');
+    entries = journal.entries;
+  } catch {
+    return refuse(deps, 'registry-unreadable');
+  }
+  if (approvalBySession(entries, approvedBy)) return refuse(deps, 'approval-by-session');
+  const subscriber = options.subscriber ?? orchestratorAddress(entries)?.name;
+  if (!isSubscriber(subscriber)) return refuse(deps, 'subscriber-missing');
+  const paths = pathsOrSay(deps);
+  if (paths === null) return EXIT.NEGATIVE;
+  const seen = new Set();
+  const { response, classified } = await ask(deps, adapter.changeArgv(target), seen);
+  const body = response?.body;
+  const head = adapter.changeHead(body);
+  const state = adapter.changeState(body);
+  if (classified.kind !== 'ok' || !['opened', 'closed', 'locked', 'merged'].includes(state)) return refuse(deps, 'change-unreadable');
+  if (state !== 'opened') return refuse(deps, 'change-not-open');
+  if (!isSha(head)) return refuse(deps, 'change-unreadable');
+  const sha = head.toLowerCase();
+  if (command === 'approve' && sha !== options.sha.toLowerCase()) return refuse(deps, 'stale-head');
+  if (options.repo !== undefined) {
+    const root = await deps.exec(['git', '-C', options.repo, 'rev-parse', '--show-toplevel']);
+    if (root.code === 0 && root.stdout.trim()) {
+      const { config: repository, error: repositoryError } = readRepositoryConfig(root.stdout.trim());
+      if (repositoryError) return refuse(deps, repositoryError);
+      if (repository.baseBranch && typeof body.target_branch === 'string' && body.target_branch !== repository.baseBranch) {
+        deps.stderr.write(`warning: ${oneLine(`change target ${body.target_branch} differs from repository.baseBranch ${repository.baseBranch}`)}\n`);
+      }
+    }
+  }
+  const wanted = { ...target, until: 'merged', subscriber };
+  if (command === 'approve') {
+    await warnIfStale(paths, deps);
+    Object.assign(wanted, { action: 'arm', sha, approvedBy });
+  } else {
+    if (adapter.currentPipeline(body)?.status !== 'running' || adapter.conflict(body).terminal || adapter.draft(body)) {
+      return refuse(deps, 'precondition-not-met');
+    }
+    const current = await configFor(options, deps);
+    if (current.error) return refuse(deps, current.error);
+    if (!armingAllowed(current.config, target.host)) return refuse(deps, 'arming-disabled');
+    if (!adapter.armed(body)) {
+      const { result } = await performGesture(adapter, 'arm', { ...target, sha }, deps, seen);
+      if (result !== 'ok') return refuse(deps, 'precondition-not-met');
+    }
+  }
+  const id = await recordSubscription(paths, deps, wanted);
+  deps.stdout.write(`!${target.change} ${command === 'approve' ? 'approved' : 'armed'} sha=${sha.slice(0, 8)} watch=${id}\n`);
   return EXIT.OK;
 }
 

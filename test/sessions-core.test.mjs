@@ -1519,12 +1519,12 @@ describe('harness registry: adapterFor(id)', () => {
 
 // ---------------------------------------------------------------------------------------------
 describe('adapter claude-code: the members of the adapter interface, exactly', () => {
-  it('exports these ten members and nothing else (no reportInstruction: the report is not tied to a harness)', () => {
+  it('exports these eleven members and nothing else (no reportInstruction: the report is not tied to a harness)', () => {
     assert.equal(claude.id, 'claude-code');
     assert.equal(claude.provider, 'anthropic');
     // R2: the adapter owns the graceful close protocol (exitSteps) and the reading of its session card (readSessionCard).
     assert.deepEqual(sorted(Object.keys(claudeLoaded.module)), sorted([
-      'id', 'provider', 'listArgv', 'parseSessions', 'launchArgv', 'parseLaunchOutput', 'stopArgv', 'permissionFiles',
+      'id', 'provider', 'listArgv', 'parseSessions', 'launchArgv', 'parseLaunchOutput', 'stopArgv', 'permissionFiles', 'callerSessionId',
       'exitSteps', 'readSessionCard',
     ]));
   });

@@ -221,7 +221,9 @@ present when they apply; a field that is not in this table is never written.
 | `plan` | Absolute path of the plan the session was launched for (`launched`). |
 | `repo` | Absolute path of the repository (`launched`). |
 | `worktree` | Absolute path of the worktree of the launch (`launched`), or of the worktree that was removed (`cleaned`). |
-| `harness` | Adapter ID on `launched`: `claude-code` or `opencode`. Older entries and implicit Claude Code background launches can omit it. |
+| `sessionNumber` | Number of the session, an integer of 1 or more (`launched`): `S<n>` is its address in the thread. Absent on a session launched before numbers existed. |
+| `harness` | Adapter ID on `launched`: `claude-code` or `opencode`. Older entries and implicit Claude Code background launches can omit it (absent means `claude-code`); a value outside the table is dropped with a warning. The thread names these harnesses `claude` and `opencode`. |
+| `launcherSessionId` | Session id of the session that ran `launch`, when the command ran inside a session (`launched`); absent otherwise. |
 | `tmux` | On `window`: `{ socket, server_pid, server_started, window_id, pane_id }`. `socket` is the configured server name; PID and start time are positive integers; window and pane are tmux IDs such as `@7` and `%8`. |
 | `state` | One of `working`, `blocked`, `idle`, `stopped`, `done`, `failed`, `closed`, `unknown`. |
 | `branch` | Name of the local branch that was deleted, on `cleaned` only (absent when it was not deleted). |
@@ -231,6 +233,7 @@ present when they apply; a field that is not in this table is never written.
 | `verdict` | `closable` or `remaining`, on `verdict` only. |
 | `to` | Destination of a message, on `report` only. |
 | `summary` | First line of the message, scrubbed, at most 200 characters, on `report` only. |
+| `detail` | Absolute path of the file that a `report` command named after `Detail:`, on `report` only. |
 
 ### Events and who writes them
 
@@ -239,14 +242,62 @@ present when they apply; a field that is not in this table is never written.
 | `launched` | `launch --confirm` | a managed session was launched |
 | `window` | `open`, `launch --confirm`, `resume --confirm` | a tmux window was created for a registered session; both `name` and `sessionId` are required |
 | `orchestrator` | `orchestrator --set` | the address that sessions report to was set or changed (`name`, `ref`, `sessionId`, `pid`) |
-| `state` | `status` | the state of a launched session changed since the last line that recorded it |
+| `state` | `status` | the state of a launched session changed since the last line that recorded it, or the harness now lists a session that was launched without a session id |
 | `verdict` | `verdict` | a plan session recorded that it can be closed (`closable`) or that something remains (`remaining`) |
 | `close-refused` | `close` | the guard refused; `reasons` says why (not written by `--check`) |
 | `closed` | `close`, `close-and-clean` | the session was stopped after the guard accepted |
 | `cleaned` | `close-and-clean` | the worktree and the local branch of a closed session were removed (`worktree`, `branch`, `cost`, `partial`); written once `closed` is, with only the gestures that worked |
-| `report` | the `report-detect` hook | a launched session sent a message to another session |
+| `report` | the `report` command, the `report-detect` hook | a launched session reported to its launcher or to the orchestrator (`report`), or sent a message to another session (the hook) |
 
 `list` writes nothing. `orchestrator --set` writes no `state` line.
+
+### Session numbers and the sender of the thread
+
+Every session that `launch --confirm` starts gets a **number**, written on its `launched` line as
+`sessionNumber`. `S<n>` is the address of the session in the thread (see `docs/thread.md`); `S0` is
+the role of the orchestrator and is never a number. The rules:
+
+- **How it is given.** `n` is the largest `sessionNumber` of the journal or the high mark, plus one.
+  The journal is read again, the number worked out, the line appended and the mark written under one
+  exclusive lock, so that launches at the same moment never get the same number. A number is never
+  given twice: the mark covers a journal that was cut back or moved.
+- **Where the lock and the mark live.** Under the **state folder** of the tool, in
+  `sessions/number.lock` and `sessions/number.high` (the state folder is `MAGCC_STATE_DIR`, else
+  `$XDG_STATE_HOME/jbr-orchestrator`, else `~/.local/state/jbr-orchestrator`). The registry folder
+  keeps holding `journal.jsonl` and the entries of the hooks, nothing else. The lock is taken for
+  a few milliseconds, waits at most 5 seconds, and is taken over when its process is dead or it is
+  older than 30 seconds; a lock that stays taken is refused (`number-lock-busy`) **after** the
+  session was started, and the message says that the session runs unregistered.
+- **Additive fields.** `sessionNumber`, `harness` and `launcherSessionId` are new keys of the
+  `launched` line; a reader that does not know them ignores them.
+- **A session launched before numbers existed** has no number: it is refused as a sender of the
+  thread (`sender-unnumbered`).
+
+**How the thread finds who is writing.** Never from an option: from the journal.
+
+| Caller | Found by |
+|---|---|
+| a Claude Code session | `CLAUDE_CODE_SESSION_ID`, matched to the `sessionId` of a `launched` line |
+| an OpenCode session | the real top folder of the git worktree of the current folder, matched to the `worktree` of exactly one **open** OpenCode session (two of them: `sender-ambiguous`) |
+| the orchestrator (`S0`) | a session id that is on **any** `orchestrator` line of the journal (the lineage: an older orchestrator keeps the role and signs `S0` with its own id) |
+
+A session is **open** until a later `closed` line matches it.
+
+**A `launched` line without a `sessionId`.** The harness may be slow to list a new session, and
+then `launch` records the line without the id (and says so). Such a session finds its sender
+identity in one of two ways, and refuses with `sender-unresolved` otherwise:
+
+1. **`status` records the id.** As soon as the harness lists the session, `status` appends a
+   `state` line that carries the `sessionId` and the same `ref` as the `launched` line, even when the
+   state did not change; the thread binds the id to the session through that `ref`.
+2. **The hook entry names the session.** The entry `<sessionId>.json` of the registry folder, when it
+   carries a `name` field equal to the name of exactly one open Claude session launched without an
+   id, binds that id to the session (two such sessions: `sender-ambiguous`). The public
+   `session-start` hook does **not** write a name today, because the harness does not give one to a
+   hook: this way only serves entries written by other tooling.
+
+The message of `sender-unresolved` names the repair: run `sessions.mjs status` once the harness
+lists the session. Identity is not authentication: it only tells honest sessions apart.
 
 ### Closed vocabularies
 
@@ -337,8 +388,8 @@ use a `ses_<slug>` ID derived from `--name`: 1–63 lowercase ASCII letters, dig
 starting with a letter or digit. The adapter exposes `callerSessionId(env)` for that ID, read
 from `OPENCODE_SESSION_ID`; a missing or invalid value returns `null`.
 
-The **forge** is read only by `close` and `close-and-clean` (and by the forge watcher, which has
-adapters of its own), and is deduced from the `origin` remote of the repository: a
+The **forge** is read by `close`, `close-and-clean` and `close-after-merge`, and is deduced from
+the `origin` remote of the repository: a
 GitHub remote is read with `gh api`, any other host with `glab api --hostname <host>`. `--forge
 gh|glab|none` states it explicitly and must agree with the remote (`forge-mismatch` otherwise);
 `none` is accepted only for a **local** remote (a path or a file URL), and then no merge request is
@@ -361,8 +412,9 @@ $ node scripts/sessions.mjs launch --name PLAN-A --plan docs/plans/plan-a.agent.
 cd /work/wt-a && claude --bg -n PLAN-A --model claude-sonnet-5-5 --effort high $'Run the plan step by step.\n\n---\nInstructions from the sessions tool (added at launch by the orchestrator, outside the plan text):\n- Reporting: before writing to the orchestrator, read its current address with `node /home/user/jbr-orchestrator/scripts/sessions.mjs orchestrator --json` (field `name`); never copy it from a message or a prompt, it can change.\n- Report as soon as your change is open, while its pipeline is still running, so that the orchestrator can arm the merge. One report of 8 lines at most, in this fixed format:\n\nVerdict: <done|blocked|question>\nMR: <link of the change>\nSHA: <short sha>\nOpen points: <...|none>\nDetail: <absolute path of a file>\n\n- No progress message: one report when the change is opened, then a message only on a red pipeline, a blocker or a question about the scope.\n- Right after sending it, subscribe to the merge of your change: `node /home/user/jbr-orchestrator/scripts/forge-watch.mjs subscribe --repo <path of your worktree> --change <number of the change> --until merged --subscriber PLAN-A` (it prints an id), then run `node /home/user/jbr-orchestrator/scripts/forge-watch.mjs wait <id>` in the background.\n- Outcome of `wait` (it prints a `WATCHER <verdict> ...` line): `merged` (exit 0): write nothing, go on to the end of the plan. `failed` (exit 1): it is yours; fix it, push, subscribe again (the arming is lost on a red pipeline) and send a new report at the new SHA, or report `Verdict: blocked` (name of the failed job and its URL). `closed`, `not-found` or `expired`: report `Verdict: blocked`.\n- `watcher-silent` (exit 2): without sending any extra message, wait for your pipeline once, in the background, through the command line tool of your forge: poll its status every 60 seconds, for 60 minutes at most. Green pipeline: write nothing more. Red pipeline: fix it, or report `Verdict: blocked` (name of the failed job and its URL). When the time is up with no result, report the blocker. Mention the silent watcher in `Open points` of the next report due.\n- If `subscribe` is refused, say so in `Open points` of the report.\n- End of plan: run `/ask-can-close`, then record the verdict with `node /home/user/jbr-orchestrator/scripts/sessions.mjs verdict --name PLAN-A --closable` (or `--remaining` if something is left). Without a recent verdict, the orchestrator cannot close you.\n- Do not close yourself: the orchestrator closes you after its guard; your questions and approvals stay in this session.\n'
 ```
 
-With `--confirm` it starts the session using the configured runner and appends a `launched` line. The
-checks, each one a refusal when it fails:
+With `--confirm` it starts the session using the configured runner and appends a `launched` line, which
+carries the number of the session (see "Session numbers and the sender of the thread"; `--json`
+prints it as `sessionNumber`). The checks, each one a refusal when it fails:
 
 - `--name`: 1 to 64 characters of letters, digits, dot, dash and underscore, starting with a letter
   or a digit, and not used by another session (journal and harness list): `invalid-name`,
@@ -470,6 +522,11 @@ the address that reports go to. Set it when the orchestrator session starts and 
 give the new session a distinct name, or close the old one first. Without `--set`, `orchestrator
 [--json]` prints the current address, or exits 1 when none is set.
 
+`orchestrator --set` does not check who runs it: it is the hand-over gesture, so it is not refused.
+Every session id that an `orchestrator` line ever carried signs `S0` in the thread and may use
+`reply`, and the lineage is never revoked (see "The identity of the sender is not an authentication"
+in `docs/thread.md`). Treat the journal folder as trusted, and do not read `from: S0` as a proof.
+
 ### `verdict`
 
 `verdict --name N --closable | --remaining` appends a `verdict` line for a session the tool
@@ -477,11 +534,178 @@ launched (`not-registered` otherwise). It is run by the **plan session itself** 
 plan, after `/ask-can-close`. A verdict older than later activity of the session is stale and the
 guard of `close` ignores it.
 
+### `report`
+
+`report --file F [--json]` is how a session tells the session that launched it (else the
+orchestrator) that its work is **done**, **blocked** or **in question**. `F` is a small text file
+with fixed English labels, one per line:
+
+```
+Verdict: done | blocked | question
+MR: <URL of the pull request or merge request>
+SHA: <7 to 40 hexadecimal digits>
+Integration: <old>..<merge>
+Open points: <text | none>
+Detail: <absolute path of a file>
+```
+
+Only `Verdict:` is required. `none` stands for "nothing" after any label. Lines that follow
+`Open points:` and start with two spaces or with `- ` belong to it. `Integration:` is for a session
+that merged into a local branch with no change to open (7 to 40 hexadecimal digits on both sides of
+`..`). A label outside this list, a label given twice, a verdict outside the table, a value that
+does not fit its label, `Open points` over 1000 bytes or `Detail` over 512 bytes: refused
+(`report-format`, `message-too-long`), and **nothing is written**.
+
+**The sender is never typed.** `--name` and `--from` are usage errors (exit 2). It is found as in the
+thread (see above): `CLAUDE_CODE_SESSION_ID` matched to a `launched` line, else the git worktree of
+the current folder for an OpenCode session. A Claude session whose id is on no `launched` line was not
+launched by the tool: `not-registered` (a session launched without an id, which "A `launched` line without
+a `sessionId`" above explains, keeps `sender-unresolved` and the name of its repair, `status`). Nobody found: `sender-unresolved`; several found:
+`sender-ambiguous`; a session with no number: `sender-unnumbered`. The orchestrator does not report
+(`orchestrator-cannot-report`), and without an orchestrator address the command refuses
+(`orchestrator-unresolved`).
+
+**What it writes**, in this order, and all or nothing as far as the checks go:
+
+1. **The thread**: one state line `writer: command` from the sender, `done` with a change is
+   `WAITING_CI`, `done` alone is `DONE`, `blocked` is `BLOCKED`, `question` is `QUESTION`; `mr` and
+   `sha` as reported, `body` is the open points (`null` for `none`). The URL of the change is read by
+   the adapter of its forge (`scripts/lib/forge/gh.mjs` for a pull request, `scripts/lib/forge/glab.mjs`
+   for a merge request): `https://<host>/<owner>/<repository>/pull/<n>` or
+   `https://<host>/<group>/.../<project>/-/merge_requests/<n>`, nothing else.
+2. **The journal**: one `report` line with the name and session id of the sender, `to` (the name of
+   the recipient), a `summary` (verdict, change, short SHA) and the `detail` path.
+3. **The forge watcher**, for a `done` report with a change **of the repository of the sender** only:
+   the ORCHESTRATOR (its name) is subscribed to the merge of the change, as `forge-watch.mjs subscribe`
+   does (the same subscription gives the same id). The repository is the `origin` of the worktree
+   that the journal records for the sender (else of the current folder); the forge, host and project
+   of the change must be those of that `origin`. Any other host or project, a pull request URL for a
+   merge request origin (or the other way round), a worktree without a forge `origin`: **no
+   subscription and a `warning:` line**; the report itself is written all the same. A GitHub host other
+   than the public one is read as a merge request forge by the tool and so never matches a pull request
+   URL: subscribe by hand in that case. `blocked` and `question` never subscribe.
+
+**Who receives it.** The session that launched the sender (`launcherSessionId` of its `launched` line)
+when that session is an open, numbered Claude session that is not in the lineage of the orchestrator;
+otherwise the orchestrator, with a warning when the launcher was lost. A report for a launcher prints
+`PENDING:` on the error output with the command that tells it (a state line does not wake a session).
+The command prints the id of the thread line (`{ "id", "to", "kind" }` with `--json`).
+
+### `reply`
+
+`reply --name N --file F [--json]` answers a session. It is **reserved to the lineage of the
+orchestrator** (`not-orchestrator` for anybody else, for a caller nobody knows, and for a caller with
+no `CLAUDE_CODE_SESSION_ID`). The target is the one **open** session of the tool called `N`
+(`target-not-found`, or `target-ambiguous`); nothing is written when it is refused.
+
+- **A Claude session** is not woken by the tool: `reply` writes a `MESSAGE` line to the thread (`from:
+  S0`, `to: [S<n>]`, `writer: command`, the text of `F` as `body`, at most 2000 bytes). When the target
+  has no **armed wait** (a live `presence/S<n>.json` of that very session), `PENDING:` is printed on the
+  error output: the answer is in the thread and nobody has read it yet. A session with no number cannot
+  read the thread (`target-unnumbered`). With `--json`: `{ "id", "delivery": "thread", "to" }`.
+- **An OpenCode session** is reached by starting one turn of it (see "Turns" below).
+
+### `write`
+
+`write --name N --file F [--wait] [--json]` hands a brief to an **open OpenCode session of the tool**
+as one turn of that session (`target-not-opencode` for a Claude session, `target-not-found` for an
+unknown or closed name). It exits at once while the turn goes on; with `--wait` it waits for the turn and
+exits `0` when the turn did, `1` otherwise.
+
+### `deliver`
+
+`deliver --id f-<16 hex> [--json]` delivers a `MESSAGE` line of the thread to each of its recipients that
+is an **open, numbered OpenCode session** (`S0` and the Claude sessions read the thread themselves).
+The text of the turn is `MESSAGE from <from> (<name>) — thread <id>:` and a new line, then the
+body. An id that is not in the thread is `message-not-found`, a line that is not a `MESSAGE` is
+`not-a-message`, a message with no OpenCode recipient is `target-not-opencode`; an id that does not look
+like `f-<16 hex>` is a usage error. Each recipient has its own result, `{ "address", "delivered", "reason?",
+"pid?", "log?" }` under `results` with `--json`, and the command exits `0` when every recipient was delivered
+or had been, `1` otherwise.
+
+The state of each delivery is a line of `deliveries.jsonl` in the thread folder (see `docs/thread.md`):
+`attempted` right before the turn starts, `sent` once it started, `failed` when it could not start.
+
+- a delivery already `sent` is not done again (`already-delivered`, not a failure);
+- an `attempted` with no outcome (the command was interrupted) is **never retried**: `delivery-uncertain`;
+- a `failed` one is retried by the next `deliver`;
+- a turn that cannot start because one is already running (`session-busy`) writes **no** attempt, so
+  the next pass can try again.
+
+### Turns
+
+A turn is one run of an OpenCode session, started by the tool through the `turnArgv` member of the
+adapter of the harness: `turnArgv({ sessionId, prompt })` returns the command as a list of words, the
+prompt arriving whole as one string. The text of the turn is the message followed by the instructions of
+the tool. An adapter **without** `turnArgv`, or no adapter at all, gives the refusal
+`harness-not-supported` and nothing is written or started. The adapter of OpenCode provides `turnArgv`, but it
+needs a `provider/model` identifier that these verbs do not pass yet (a turn carries a message, not a tier): its
+command is refused as `invalid-turn` (`the adapter could not build the command of the turn: ...`) and nothing
+is written or started either. Until the verbs choose a model for a turn, **a turn of a real OpenCode session
+is refused**; the thread and the journal are unaffected.
+
+- **One turn at a time.** The slot of a session is `<state folder>/sessions/turns/<session id>.turn`
+  (`{ schema, pid, ts, log }` of the running turn), checked and written under a short lock next to it. A
+  turn that is still running makes the next one refuse with `session-busy`; a slot whose process is dead
+  (or a zombie, or older than 12 hours) is free.
+- **The output of a turn** goes to a log file in the same folder (`0600`, the folders are `0700`); its
+  path is printed.
+- **The turn starts in the worktree of the session** when that is a folder; when it is not, the turn starts
+  in the current folder and a `warning:` says so.
+- **State.** Starting a turn appends a `state` line `working` for the session to the journal, right before
+  the start: a send attempt makes any earlier verdict stale. A turn that cannot be started is
+  `envoi-opencode`.
+
+Refusal codes of these verbs: `report-format`, `report-unreadable`, `message-too-long`, `not-registered`,
+`sender-unresolved`, `sender-ambiguous`, `sender-unnumbered`, `orchestrator-cannot-report`,
+`orchestrator-unresolved`, `not-orchestrator`, `target-not-found`, `target-ambiguous`,
+`target-not-opencode`, `target-unnumbered`, `harness-not-supported`, `session-busy`, `message-not-found`,
+`not-a-message`, `delivery-uncertain`, `envoi-opencode`, `prompt-unreadable`, `prompt-empty`,
+`prompt-invalid`, `prompt-too-long`, `invalid-turn`.
+
+The identity of the sender is not an authentication (see `docs/thread.md`): these verbs tell honest
+sessions apart, nothing more.
+
+### `questions`
+
+`questions [--all] [--json]` lists the questions that the sessions asked their human and that nobody
+answered yet, newest first. It **reads and writes nothing**: it reads the two files of the question hooks
+and the journal. Exit codes: `0`, `2` for a usage error.
+
+- **Which sessions.** Only the sessions that the tool launched, still open, and never the orchestrator. A
+  question of any other session is not listed.
+- **Pending.** A question is pending when its session has no answer line later than it. With `--all` the
+  answered questions are listed too, with `answered` true.
+- **Output.** One line per question, `<name>  <header>  <time>` (`  answered` appended with `--all`), or
+  `(no pending question)`. With `--json` a list of `{ "name", "session_id", "header", "ts", "answered" }`.
+  `header` is the first header of the line and `(+n)` when it asked `n` more questions.
+- **OpenCode.** The questions of an OpenCode session are **not read**: they need a member of the adapter of
+  that harness that does not exist yet. The verb does not guess; a question of such a session is absent
+  from the list.
+
+The two files are `questions/asked.jsonl` and `questions/answered.jsonl` under the state folder (folder
+`0700`, files `0600`, one JSON object per line, appended by one write each). They are written by two hooks
+of Claude Code, `question-asked` (before the question tool runs) and `question-answered` (after it ran).
+Both are sensors: they exit `0` and print nothing whatever happens, and they import `node:` built-ins only.
+
+| File | Line |
+|---|---|
+| `asked.jsonl` | `{ ts, session_id, session_name, cwd, questions: [{ header, question }] }`, each text cleaned and cut to 300 characters |
+| `answered.jsonl` | `{ ts, session_id, session_name, cwd, questions: [{ header, question, answers, note }] }` |
+
+The questions are read in `tool_input.questions` of the payload, the answers in `tool_response.answers`
+(never in `tool_input.answers`, which the caller can fill in); nothing is written when the call failed
+(`tool_response.is_error`) or when the shape does not fit. `answers` holds the labels of the options that
+were chosen (a multiple choice is split on the labels, which may hold a comma); `note` is the free text
+of the person (the annotations, or an answer that is none of the options), at most 500 characters, else
+`null`. Secrets, e-mail addresses, home folders and control characters are removed from every stored text.
+
 ### `status`
 
 `status [--json]` prints the snapshot: the orchestrator address, each launched session with its
 state and its artifacts, and the live sessions the journal does not know, marked `unmanaged`, which
-are never closable. It appends a `state` line for each launched session whose state changed.
+are never closable. It appends a `state` line for each launched session whose state changed, and one
+for a session that was launched without a session id once the harness lists it.
 
 ```console
 $ node scripts/sessions.mjs status --json
@@ -691,14 +915,44 @@ done: worktree-remove /work/wt-b
 done: branch-d feat/plan-b
 ```
 
+### `close-after-merge`
+
+```text
+node scripts/sessions.mjs close-after-merge --change <n> [--repo <path>]
+```
+
+`--repo` defaults to the current checkout, including a linked worktree. The command uses the
+primary checkout's [repository configuration](#forge-and-repository-configuration), or `origin`'s
+remote `HEAD` if `baseBranch` is absent. It reads the numbered GitLab merge request or GitHub
+pull request. The change must be merged into that base, from the same project.
+
+The launch journal links the source branch to a worktree. With no matching session, the command
+prints `nothing closed` and exits `0` without cleaning. Matching sessions must share one linked
+worktree and at most one may still be open. It refuses to touch a worktree used by another open
+session or to clean the caller or orchestrator, even when recorded closed.
+
+After fetching `origin`, the worktree tip must be an ancestor of `origin/<base>` and the branch
+must have no open change. Modified and untracked files refuse cleanup. The allowed ignored
+directories are `node_modules/`, `target/`, `dist/` and `.turbo/` at any depth, and `tmp/`
+at the root only. Other ignored data is reported by path. The command reuses the
+`close-and-clean` guard, including the refusal to stop a working or blocked session. It waits
+for an eligible live session to stop before removing anything; an already closed session needs
+no stop. Worktree removal and local branch deletion are unforced; no remote branch is deleted.
+
+The primary checkout is fast-forwarded only if clean and on the base branch. A skipped or failed
+fast-forward produces a warning. Success prints `closed ... worktree=removed branch=deleted`
+and exits `0`; a refusal exits `1`. If local branch deletion fails, the journal and error record
+that the worktree was removed.
+
 ## Forge watcher
 
 `scripts/forge-watch.mjs` watches merge requests and pull requests so that nobody has to poll them.
 Node 24 or later, no dependency. It is a deterministic daemon with **no model call**: it asks the
-forge, once per round, **one request per change** (a forge, a host, a project and a change number)
-whatever the number of subscribers, and writes one **verdict** per subscription. It **only reads**:
-it never merges, never arms a merge and never writes to the forge. Exit codes of every command:
-`0` OK (`merged`), `1` negative (`failed`, `closed`, `not-found`, `expired`), `2` silent watcher, `3`
+forge for each tracked change (a forge, a host, a project and a change number) once per round,
+sharing the read across subscribers. It also reads jobs or check-runs for the event stream and
+verdict details. It writes one **verdict** per subscription. By default it only reads the forge.
+With opt-in, it executes a human approval of one SHA; it never decides what to merge.
+Exit codes: `0` OK (`merged` for `wait`), `1` a refusal or a negative verdict, `2` silent watcher, `3`
 unknown id, `4` invalid usage (a `forge-watch: <message>` line and the usage on the error output,
 nothing on standard output).
 
@@ -706,11 +960,14 @@ nothing on standard output).
 
 | Command | Effect |
 |---|---|
-| `serve [--interval <seconds>] [--rounds <n>]` | the daemon, **in the foreground**: one round every `--interval` seconds (30 by default); `--rounds` stops after that many rounds (it is there for tests); a heartbeat after every round |
+| `serve [--interval <seconds>] [--rounds <n>] [--config <path>]` | the daemon, **in the foreground**: one round every `--interval` seconds (30 by default); `--rounds` stops after that many rounds (it is there for tests); a heartbeat after every round |
 | `subscribe (--repo <path> \| --forge gh\|glab --host <host> --project <path>) --change <n> --until merged --subscriber <name>` | records a subscription and prints its id |
+| `approve (--repo <path> \| --forge glab --host <host> --project <path>) --change <n> --sha <sha> [--subscriber <name>] [--config <path>]` | records approval of one full SHA for the daemon |
+| `arm (--repo <path> \| --forge glab --host <host> --project <path>) --change <n> [--subscriber <name>] [--config <path>]` | arms a running pipeline on the head read from the forge, then subscribes to the outcome |
 | `wait <id> [--json]` | reads the **local files only**, never runs a program, and prints the verdict once there is one |
 | `list [--json]` | the active subscriptions, the heartbeat and the 20 latest verdicts |
 | `remove <id>` | removes a subscription (an unknown id is exit `3`) |
+| `unit --print` | prints a systemd user unit to stdout |
 
 `subscribe`:
 
@@ -727,12 +984,13 @@ nothing on standard output).
 - The id is `w-` and 8 hexadecimal digits. One subscription is one line, and the **same
   subscription gives the same id**: subscribing twice costs nothing. After a verdict, or a `remove`,
   the same subscription gets a **new** id: that is how a session subscribes again after a `failed`.
-- Two subscribers of one change cost one request.
+- Two subscribers of one change share the same polling requests.
 
 ### Verdicts
 
-The closed vocabularies are `merged | failed | closed | not-found | expired` for the verdict and
-`job-failed | canceled | skipped | manual` for the cause of a `failed`. A value outside a table is
+Ordinary subscriptions can end in `merged`, `failed`, `closed`, `not-found`, `expired` or
+`conflict`. The cause of `failed` is `job-failed | canceled | skipped | manual`. Approval subscriptions
+can also produce the verdicts in the [approval verdict table](#approval-verdicts). A value outside a table is
 **dropped with a `warning:` line and never cast**; the line, or the signal, stays harmless.
 `watcher-silent` is a verdict of the **client** only, never written to the journal, with the cause
 `absent`, `stale` or `auth` (below).
@@ -748,10 +1006,11 @@ jobs and the bridges of the head pipeline, 100 per page). First line that applie
 | not found (404) | `not-found` |
 | open, pipeline of the head commit `failed` | `failed`, cause `job-failed`: the red job (or bridge) with the lowest id that is not allowed to fail |
 | open, pipeline of the head commit `canceled`, `skipped` or `manual` | `failed`, with that cause |
+| open with no failing CI verdict, and either `has_conflicts` is true or `detailed_merge_status` is `conflict` or `need_rebase` | `conflict`, cause `rebase-required` for `need_rebase`, otherwise `conflict` |
 | open, with no pipeline for the head commit, or one that is going, or `success`, or a merge under way (`locked`) | no verdict: the merge is awaited |
 | a state or a status outside the table | no verdict, with a `warning:` |
 
-The detailed merge status never decides. The jobs and bridges are paged up to **10 pages**; past
+The jobs and bridges are paged up to **10 pages**; past
 that, the verdict is judged on what was read, with a `warning:`.
 
 **GitHub** (`gh api -i repos/<owner>/<repo>/pulls/<n>`, then, for an open pull request only,
@@ -761,12 +1020,13 @@ commit, following the `Link` header with `rel="next"`, at most 10 pages). The ho
 
 | What the forge says | Verdict |
 |---|---|
-| a merge time (`merged_at`) is set | `merged` (the merge commit and the address) |
+| a merge time (`merged_at`) is set and the merge commit is usable | `merged` (the merge commit and the address) |
 | closed with no merge time | `closed` |
 | not found (404, whether the program exits `1`, as `gh` does, or `0`) | `not-found` |
 | open, and **every** check-run of the head commit is `completed`, with a `failure` or `timed_out` conclusion | `failed`, cause `job-failed` (the first failing check-run is named) |
 | the same, with a `cancelled` conclusion | `failed`, cause `canceled` |
 | the same, with an `action_required` conclusion | `failed`, cause `manual` |
+| open, no failing CI verdict, and `mergeable` is `CONFLICTING` or `false` | `conflict`, cause `conflict` |
 | open, and a check-run is not `completed`, or no check-run, or only `success`, `neutral` and `skipped` | no verdict |
 | a state or a conclusion outside the table | no verdict, with a `warning:` (never a failure) |
 
@@ -779,15 +1039,128 @@ with fake programs, like the GitLab one: neither is tested against a live forge 
 `expired`, written even when the forge is in backoff or refuses the token. The forge speaks first: a
 change that is merged is `merged`, however old the subscription.
 
-**Read only, by test.** Every command line the adapters build is an `api` call that reads: none
-carries a method flag (`-X`, `--method`), a field flag (`-f`, `-F`, `--field`, `--raw-field`), an
-input (`--input`) or the word `merge`. The tests check that on every call of the fake programs.
+### Approval and immediate arming
+
+Review the change and its target first. `approve` compares `--sha` (40 hexadecimal digits) with
+the open change's head and records an idempotent approval subscription for that SHA. It prints
+`!<n> approved sha=<sha8> watch=<id>`. The subscription adds `action: "arm"`, `sha` and
+`approvedBy` (the caller's session id or `null`); the verdict line adds `action: "arm"`. The
+orchestrator's current address is the default subscriber for both commands.
+
+`arm` runs without the daemon. It reads the head and requires a pipeline `running` at that SHA,
+with no known conflict and no draft. If not already armed, it sends a SHA-bound GitLab `PUT` and
+checks the state again. It then records an ordinary merge subscription and prints
+`!<n> armed sha=<sha8> watch=<id>`. It does not create an approval subscription or a daemon action log.
+
+Both require the GitLab host to be opted in. This is an accident guardrail, not a security boundary.
+Until the sessions registry is drained at the public side, a session of a fleet that calls the vendored
+`forge-watch.mjs approve` directly is not refused, because the guard reads the caller from its own
+registry journal.
+The SHA is sent to GitLab as a write precondition; the target branch is not enforced by approval or
+arming. With `--repo`, a mismatch against a known `baseBranch` produces a warning; with explicit
+forge coordinates there is no repository configuration to compare. GitHub has no arming adapter.
+`approve` also warns if the heartbeat identifies watcher files modified after daemon startup;
+the warning does not veto approval.
+
+#### Approval refusals
+
+These are exit `1`, with the reason on stderr and no subscription written. `arm` can already have
+sent a `PUT` if its read-back could not confirm arming.
+
+| Reason | Meaning |
+|---|---|
+| `stale-head` | `approve` was given a SHA other than the current head |
+| `approval-by-session` | the caller is a launched worker outside the recorded orchestrator lineage |
+| `registry-unreadable` | the journal could not be read or any of its lines is invalid (fail closed) |
+| `change-not-open` | the forge reports a known state other than open |
+| `change-unreadable` | the change, its state, or its head could not be read |
+| `arming-disabled` | the host is not in `forge.arming.hosts` |
+| `arming-not-supported` | the forge does not implement arming (`gh`) |
+| `subscriber-missing` | no explicit subscriber and no usable orchestrator address |
+| `precondition-not-met` | `arm` has no running pipeline on the head, sees a draft or conflict, or could not confirm the write |
+
+#### Approval verdicts
+
+The daemon compares an open change's head with the approved SHA before judging CI. It checks the
+arming allow-list again before deciding whether to write. It arms only while the pipeline is
+`running` on that SHA, and can request the merge when that pipeline is `success`. Each GitLab
+`PUT` carries the approved SHA and is followed by a read-back. Drafts are not written to.
+Ordinary CI, conflict and terminal verdicts also apply. The following additional verdicts are
+approval-only, return `1` from `wait`, and repeat the verdict name in `cause`:
+
+| Verdict | Meaning |
+|---|---|
+| `head-changed` | the open change no longer has the approved head |
+| `arming-failed` | the budget of two failed or interrupted arm attempts has been exhausted |
+| `merge-failed` | the budget of two failed or interrupted merge attempts has been exhausted |
+| `no-pipeline` | the daemon saw no current pipeline three times in a row |
+| `arming-disabled` | allow-list permission was removed or cannot be read, or the adapter cannot arm |
+
+Notes on these verdicts:
+
+- The retry budget of two `PUT`s is counted per subscription id, so a new `approve` after a terminal
+  failure creates a new subscription and gets a fresh budget.
+- `arming-disabled` after a successful arm (the host was removed from `arming.hosts`) is terminal, and
+  the change may still merge on the forge.
+- Order matters. An approval retires the plain subscription of the same change and subscriber, so
+  the merge gives one verdict. A plain subscription made after an approval is a separate
+  subscription and also gets its own verdict.
+
+`forge-watch/actions.jsonl` is append-only and is not compacted. Lines carry `v: 1, ts, id, gesture, result, sha, http`
+(`http` is the response status or `null`). An `attempted` line is flushed before the write so a
+restart can count an interrupted attempt; the outcome is appended after read-back. The vocabulary is:
+
+| Gesture | Results |
+|---|---|
+| `arm`, `merge` | `attempted`, `ok`, `unconfirmed`, `refused`, `draft`, `conflict` |
+| `no-pipeline` | `absent` |
+| `pipeline-seen` | `seen` |
+
+### Change event stream v1
+
+The daemon appends changed observations to `forge-watch/events.jsonl`. It keeps polling a previously
+observed nonterminal change for up to 24 hours after its last observation even with no active
+subscription. `tracking.jsonl` is an internal checkpoint; `events.jsonl` is compacted at 1 MiB,
+keeping approximately the newest quarter on line boundaries.
+
+Every event has `schema: 1, ts, project, change, sha, kind, pipeline, stage, done, total, job, url, cause`.
+The kinds are `ci.waiting`, `ci.running`, `ci.failed`, `ci.canceled`, `ci.success`, `change.armed`,
+`change.merged`, `change.closed` and `ci.other`. Missing details are `null`; URLs have credentials,
+query strings and fragments stripped. `cause` is `job-failed` for `ci.failed`, `canceled`, `skipped`
+or `manual` for `ci.canceled`, and `null` otherwise. The pure `readEventLine` export validates the
+closed tables and warns and drops invalid lines.
+
+GitLab reads the current pipeline's jobs for progress, including the current `stage` and
+finished/total counts, and jobs and bridges for a failing pipeline. GitHub reads check-runs:
+`pipeline` and `stage` are `null`, `done` and `total` count completed and total check-runs, and
+`job` names the first failing check when failure is settled. A non-null `autoMergeRequest` (or
+`auto_merge`) can produce `change.armed`; it reports forge state and does not enable writes from `gh`.
+
+### Forge and repository configuration
+
+`serve`, `approve` and `arm` read `forge.json` via `--config <path>`, then `MAGCC_FORGE_CONFIG`,
+then `$XDG_CONFIG_HOME/jbr-orchestrator/forge.json` (or `~/.config/jbr-orchestrator/forge.json`).
+For example:
+
+```json
+{"schemaVersion": 1, "arming": {"hosts": ["git.example.com"]}}
+```
+
+`arming.hosts` is an array of host names, matched without regard to case. Its absence means no arming.
+The repository file is `<repo>/.orchestrator/repository.json`; its only optional key this release is
+`baseBranch`, a Git branch name. `installCommand` is reserved for a later release and is an unknown
+key here. Example: `{"schemaVersion": 1, "baseBranch": "release/stable"}`.
+
+Both files are UTF-8 JSON objects, require `schemaVersion: 1`, and refuse unknown keys or invalid
+values. A missing default file is neutral; a missing explicitly designated file is refused.
+Refusals take the form `config-refused: <file>: <key path>: <reason>`. The closed
+`FORGE_CONFIG_SCHEMA` and `REPOSITORY_CONFIG_SCHEMA` are exported by `scripts/lib/config-core.mjs`.
 
 ### The client side: `wait`
 
 `wait <id>` polls the local files every 5 seconds and exits with the code of the verdict. It prints one
 line, with the fields in this order, `<sha8 | cause | ->` being the first 8 characters of the merge
-commit for `merged`, the cause for `failed` and a dash otherwise, and `<url | ->` the address of the
+commit for `merged`, the cause when present and a dash otherwise, and `<url | ->` the address of the
 change or of the pipeline:
 
 ```
@@ -830,7 +1203,7 @@ last verdicts: 2
   does not stop the others of the round.
 - **Heartbeat.** After every round, even when there is nothing to watch, `heartbeat.json` is replaced
   with `v`, `ts`, `next` (the time of the next round, one delay after `ts`), `state` (`ok`, `backoff`
-  or `auth`) and `pid`.
+  or `auth`), `pid`, `startedAt` (daemon startup time) and `codeRoot` (the directory of the daemon script).
 - **Lock.** While it runs, the daemon holds a pid file (below). A **second daemon is refused**. A pid
   file that names a dead process is taken over, with a warning; so is one that names a live process
   that is not a daemon (a reused process id), **where `/proc` can tell**. Without `/proc`, the identity
@@ -852,9 +1225,13 @@ target left alone.
 |---|---|---|
 | `forge-watch/subscriptions.jsonl` | appended | `{ v: 1, evt: "subscribe", ts, id, forge, host, project, change, until, subscriber }`, or `{ v: 1, evt: "remove", ts, id }`; the active subscriptions are the subscribed minus the removed minus the judged |
 | `forge-watch/journal.jsonl` | appended | one verdict per id, written once: `{ v: 1, ts, id, forge, host, project, change, until, subscriber, verdict, cause, sha, url, job }` |
-| `forge-watch/heartbeat.json` | replaced | `{ v: 1, ts, next, state, pid }` |
+| `forge-watch/heartbeat.json` | replaced | `{ v: 1, ts, next, state, pid, startedAt, codeRoot }` |
+| `forge-watch/actions.jsonl` | appended | approval observations and write-ahead attempts and outcomes |
+| `forge-watch/events.jsonl` | appended and compacted | change event stream v1 |
+| `forge-watch/tracking.jsonl` | replaced | internal event tracking checkpoint |
 | the pid file of the daemon, in the folder `forge-watch` | replaced | the process id of the running daemon, named `serve` with the extension `pid` |
 | `monitor/cursor.json`, `monitor/batches.jsonl` | replaced, appended | see "Monitor" |
+| `questions/asked.jsonl`, `questions/answered.jsonl` | appended (by the question hooks) | see "`questions`" |
 
 A line that is malformed, or outside a vocabulary, is dropped with a `warning:`, never an exception.
 A daemon that is restarted re-derives its active subscriptions from the files, without a duplicate
@@ -864,10 +1241,11 @@ nobody to read it: `remove` cleans it.
 ### Running the daemon
 
 `serve` runs in the **foreground** and the user supervises it: a terminal multiplexer, or a user
-service of the init system. The tool ships no service file and installs nothing. As a text example
-for a user service of systemd, saved by the user as `forge-watch.service` in their own units folder
-(`<tool>` is the absolute path of this repository, `<node>` the absolute path of `node`, and the first
-folder of `PATH` the one that holds the `gh` and `glab` programs):
+service of the init system. `node scripts/forge-watch.mjs unit --print` prints a systemd user unit
+with the current Node executable, the absolute script path, explicit `PATH` and
+`WantedBy=default.target`. It does not call `systemctl` or install anything. Run it with the
+desired `gh` and `glab` on `PATH`. If you use a custom state or config location, make it available
+in the service environment as well. A unit can look like this:
 
 ```ini
 [Unit]
@@ -879,8 +1257,7 @@ ExecStart=<node> <tool>/scripts/forge-watch.mjs serve
 Restart=on-failure
 ```
 
-Add an `[Install]` section that is wanted by the default target of the user manager if the service
-must start with the session. The **`PATH` must be explicit**: a service does not get the one of an
+The **`PATH` must be explicit**: a service does not get the one of an
 interactive shell. Check the authentication in that minimal environment before relying on it, with
 the program of the forge you use (the expected answer starts with `HTTP/` and ends with `200`):
 
@@ -889,6 +1266,10 @@ env -i HOME="$HOME" PATH=<folder of glab>:/usr/bin:/bin glab api --hostname <hos
 ```
 
 ## Monitor
+
+An approval verdict with `action: "arm"` and `verdict: "merged"` is printed as
+`MERGED <project> !<change> <sha8>` in place of `WATCHER`. It uses the same subscriber filter and
+batch ordering as ordinary forge verdicts. `wait` still uses `WATCHER`.
 
 `scripts/monitor.mjs [--once] [--threshold <tokens>] [--window <seconds>] [--harness claude-code|none]`
 is what wakes the orchestrator for the things it would otherwise have to poll. Node 24 or later, no
@@ -911,14 +1292,31 @@ output, nothing written).
 |---|---|---|
 | the journal of the forge watcher (only the complete lines added since the last pass) | `WATCHER <project> !<change> <verdict> <sha8 \| cause \| -> <url \| ->` (the commit only for `merged`) | the subscriber of the verdict is not the orchestrator. If the registry cannot be read (a bad line, or no registry) every verdict is **kept**, with a `warning:` for a bad line: a lost verdict costs more than a wake |
 | the list of the harness (`claude agents --json --all`, read every 20 seconds in background mode and once with `--once`) | `OPENED <name>` for a session that came into the list, `CLOSED <name>` for one that left it | `OPENED` for a session the registry says it launched; `CLOSED` for a session the registry closed less than 60 seconds ago. A list that cannot be read is a `warning:`, not an empty list: nobody is said to be closed |
+| the questions of the sessions (`questions/asked.jsonl`, only the lines added since the last pass) | `QUESTION <name> — <header>` | the question has an answer later than it; the session is closed, is the orchestrator or was not launched by the tool; the question is older than 24 hours. Questions of OpenCode sessions are not read (see `questions`) |
+| the thread (only the lines added since the last pass) | `MESSAGE <from> (<name>) <id> — <text>` for a `MESSAGE` whose recipients include `S0`; `SIGNAL <kind> <from> (<name>) <id>` for a `BLOCKED` or `ERROR` that a model wrote (`writer: model`) | the line is older than 24 hours; a `BLOCKED` written by a report is not a signal |
+| the deliveries to OpenCode sessions | `DELIVERY-FAILED <address> <id>` | the delivery succeeded, or 30 minutes have not passed since the message |
 | the transcript of the orchestrator (the session of its last `orchestrator` line) | `CONTEXT <n>k (threshold <s>k)`, last | the context is not above the threshold |
 
 **When to expect silence.** The monitor compares session IDs between list reads. A worker that
-finishes or goes idle while it is still listed produces no `CLOSED` line. The monitor does not relay
-direct messages or emit a line for registry `report` entries or `closable` verdicts. For example, a
-tool-launched worker can finish on a local remote and deliver its report directly while the monitor
-keeps waiting: there is no forge verdict, its launch is filtered, and a recent close by the tool is
-filtered too. Use the direct message channel for the report.
+finishes or goes idle while it is still listed produces no `CLOSED` line. The monitor does not emit a
+line for registry `report` entries or `closable` verdicts, nor for the state lines of the thread
+(`DONE`, `WAITING_CI`, a `BLOCKED` that a report wrote). For example, a tool-launched worker can finish
+on a local remote and write its report while the monitor keeps waiting: there is no forge verdict, its
+launch is filtered, and a recent close by the tool is filtered too. A `MESSAGE` addressed to `S0`, a
+question and a `BLOCKED` or `ERROR` that a model wrote do wake it.
+
+**The messages sources print each entry once.** With no cursor they replay the **last 24 hours** and
+nothing older. What a batch printed is remembered by key (member `seen` of its line in
+`monitor/batches.jsonl`), so an entry is not printed again after a restart or when the cursor was lost.
+Texts are shown on one line, without control characters, and a text longer than 240 characters is cut.
+
+**Delivery to OpenCode sessions.** For each `MESSAGE` addressed to an open, numbered OpenCode session the
+monitor runs `scripts/sessions.mjs deliver --id <id> --json`, at most once every 30 seconds, until it
+exits `0` or 30 minutes have passed since the message. Then it prints one `DELIVERY-FAILED <address> <id>`
+line for each address that was not reached and tries no more. The deliveries still being tried are kept
+in the cursor. While no turn can be started (`harness-not-supported`, or `invalid-turn` for the adapter of
+OpenCode, which needs a model that `deliver` does not pass yet), `deliver` refuses and the line appears after
+30 minutes.
 
 The context is the input, the cache read and the cache written of the **last call of the main
 conversation**; a sub-agent call and a `<synthetic>` message are not calls, and the output tokens
@@ -931,18 +1329,26 @@ A transcript that cannot be read gives the batch without the line, with a `warni
 **State.** `monitor/cursor.json` (replaced) says where the last pass stopped. If it is missing or
 invalid, the monitor starts at the current end of the watcher journal and takes the current session
 list as its baseline. That snapshot produces no output: a session already on the list does not
-produce `OPENED`, and existing watcher verdicts are not replayed. An invalid cursor also gives a
-`warning:`. `monitor/batches.jsonl` (appended) records `{ ts, emitted, retained, dropped }` when a
+produce `OPENED`, and existing watcher verdicts are not replayed (the messages sources replay their
+last 24 hours, once each). An invalid cursor also gives a `warning:`. The cursor also holds the position
+in `questions/asked.jsonl` and in the thread, and the deliveries being tried.
+`monitor/batches.jsonl` (appended) records `{ ts, emitted, retained, dropped, seen? }` when a
 batch is printed or a `--once` pass only filters events. A background monitor with only filtered
 events keeps waiting; it records those counts if it later prints a batch. For tests,
 `MAGCC_MONITOR_TEST_POLL_MS` replaces the pause between two passes and the time between two reads of
-the list of the harness.
+the list of the harness, `MAGCC_MONITOR_TEST_NOW` (an ISO instant) is the clock of the messages sources,
+and `MAGCC_MONITOR_TEST_DELIVER` (a program) is run as `<program> --id <id> --json` in place of
+`sessions.mjs deliver`.
 
 ```console
 $ node scripts/monitor.mjs --once
 WATCHER team/tool !8 merged 3b4c5d6e https://git.example.com/team/tool/-/merge_requests/8
 OPENED EXPERIMENT
 CLOSED PLAN-B
+QUESTION EXPERIMENT — Scope
+MESSAGE S2 (PLAN-C) f-0123456789abcdef — need a decision on the branch
+SIGNAL BLOCKED S1 (PLAN-A) f-0123456789abcde0
+DELIVERY-FAILED S3 f-0123456789abcde1
 CONTEXT 248k (threshold 200k)
 ```
 

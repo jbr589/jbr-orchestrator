@@ -115,6 +115,8 @@ Taken from the `WARN` lines printed by `npm exec --no -- magcc build` on this se
 | The five guard hooks | yes | no | no | `targets = ["claude-code"]` in each of the five descriptors. The build prints no WARN for this loss: it comes from the descriptors, not from a compiler limit. |
 | Session registry hooks | yes | no | start and end only | `targets = ["claude-code", "pi"]` for `session-start` and `session-end`, `["claude-code"]` for `artifacts-detect`: pi entries have no artifacts, opencode writes no entry (it has no end-of-session event). No WARN: the losses come from the descriptors. On pi the hook bodies are proved by the tests only; the emitted pi extensions are not exercised. |
 | Report events (`report-detect`) | yes | no | no | `targets = ["claude-code"]`: the hook recognises a message to another session by the shape of the tool input, which is specific to that target. No WARN: the loss comes from the descriptor. |
+| Question records (`question-asked`, `question-answered`) | yes | no | no | `targets = ["claude-code"]` in both descriptors: the hooks read the payload of the question tool of that harness (`tool_input.questions`, `tool_response.answers`), a shape no other target shares. On opencode and pi no question is recorded, so `sessions.mjs questions` and the `QUESTION` lines of the monitor stay empty for their sessions. No WARN: the loss comes from the descriptors. |
+| Reduced `plan-gate` coverage (`write` and `edit` only) | partial | no | no | Since magcc 0.4 a hook matcher can no longer name `MultiEdit` or `NotebookEdit`, so the gate covers the `write` and `edit` capabilities only; a `MultiEdit` or `NotebookEdit` call on `docs/plans/plan-*.md` is not blocked. No WARN: the loss comes from the compiler's matcher vocabulary. |
 | Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
 | Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
 | Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover` and `manager`; pi "carries tier/effort with no equivalent in a prompt template" (for `manager`: "tier/effort/capabilities"). |
@@ -179,7 +181,7 @@ To use the pi output:
 
 ## The plan gate
 
-On Claude Code, the `plan-gate` hook blocks Write, Edit, MultiEdit and NotebookEdit calls on
+On Claude Code, the `plan-gate` hook blocks Write and Edit calls on
 `docs/plans/plan-*.md` unless `/plan-action` or `/plan-run` was invoked in the last 30 minutes.
 This is a workflow aid; shell writes are outside its scope. The invocation is recorded as a marker
 file by `plan-prompt-detect` (when you type the
@@ -331,6 +333,7 @@ must be a `.agent.md` file inside its worktree.
 | `orchestrator --set` | yes | registered sessions only | no |
 | `list`, `verdict`, `orchestrator` (read) | yes | yes (no registry entries) | yes (entries without artifacts) |
 | `report-detect` (report events) | yes | no | no |
+| `question-asked`, `question-answered` (question records), `questions` | yes | no (questions are not read until the adapter has the member for them) | no |
 | `forge-watch` | yes | yes (it talks to the forge, not to the harness) | yes (same) |
 | `monitor` | yes | verdicts, no session lines (`--harness none`); `CONTEXT` only if a Claude Code transcript of the orchestrator is readable | same as opencode |
 | `overview`, `task-cost` (they read Claude Code transcripts) | yes | no | no |
@@ -356,20 +359,25 @@ waited for is waited for by a small program that reads, and the orchestrator hea
   red pipeline, a blocker or a question about the scope. A session that has nothing to decide says
   nothing.
 - **The forge watcher** (`scripts/forge-watch.mjs`) is a daemon that you run in the foreground, or
-  under your own service manager, and that **only reads** the forge: one request per change per
-  round, whatever the number of subscribers. A session subscribes itself to the merge of its change
-  and waits for the verdict in the background; the verdicts are `merged`, `failed`, `closed`,
-  `not-found` and `expired`. It works with `gh` and with `glab`; the host of GitLab is never built in,
-  it comes from the remote of the repository or from `--host`. Its state lives in
-  `$XDG_STATE_HOME/jbr-orchestrator/` (or `MAGCC_STATE_DIR`), apart from the registry. It never
-  merges, and it never arms a merge. The contract, with an example of a user service in text, is in
-  `docs/session-registry.md`.
+  under your own service manager. Use `serve` to run it and `unit --print` to print a systemd user
+  service without installing it. A session can `subscribe` and `wait`; use `list` and `remove` to
+  inspect and manage subscriptions. The daemon shares each change read across subscribers and reads
+  pipeline jobs for its event stream. It executes a human approval of one SHA; it never decides
+  what to merge. Without opt-in it reads the forge only. `gh` can watch but cannot arm. State lives
+  in `$XDG_STATE_HOME/jbr-orchestrator/` (or `MAGCC_STATE_DIR`), apart from the registry.
+  See the [forge watcher contract](docs/session-registry.md#forge-watcher).
 - **The monitor** (`scripts/monitor.mjs`) runs in the background. It prints its first batch of forge
   verdicts addressed to the orchestrator or changes in which sessions the harness lists, then exits.
   The orchestrator handles the batch and **starts the monitor again at once**. High context is only
   reported alongside other lines. The monitor filters out launches and recent closes done by the
   session tool. A worker that finishes and stays listed can report by direct message without waking
   the monitor. On first run, the current list and existing forge verdicts are the baseline.
+  It also prints `QUESTION` (a session asks its human and nobody answered), `MESSAGE` (a thread message
+  addressed to the orchestrator), `SIGNAL` (a `BLOCKED` or `ERROR` that a model wrote in the thread) and
+  `DELIVERY-FAILED` (an OpenCode message not delivered after 30 minutes of tries), each entry once; with
+  no cursor it replays the last 24 hours. `node scripts/sessions.mjs questions [--all] [--json]` lists the
+  pending questions at any time and writes nothing.
+  For an approval that merged, `monitor` prints `MERGED <project> !<change> <sha8>` in place of `WATCHER`.
   See the [monitor contract](docs/session-registry.md#monitor).
 - **`/overview`** prints the state on one page: the address, the size of the context with the mark
   `handover due` above the threshold (`200000` tokens by default), the sessions, the worktrees, the
@@ -382,37 +390,49 @@ waited for is waited for by a small program that reads, and the orchestrator hea
   the tip of the branch must be in `origin/<base>`: a squash merge is **not** recognized there, and
   the guard refuses. The cost of the task (`scripts/task-cost.mjs`, the price of the tokens at the
   public API rate, with a lower bound when a model has no price) is read before the session is closed.
+- **`close-after-merge --change <n> [--repo <path>]`** checks the numbered change on the forge,
+  finds the recorded session on its source branch, and cleans an integrated linked worktree.
+  The merge must target `repository.json`'s `baseBranch`, or `origin`'s remote `HEAD` by default.
+  See [close after merge](docs/session-registry.md#close-after-merge).
 
-**Merging.** The go to launch a session is the go to merge its change, within the scope that was
-validated, **provided** the orchestrator has read the change again and checked it. It reads the
-change on the forge, never the word of the session: the head commit, the status of the pipeline of
-that commit, then the diff of that commit. Then:
-
-- the pipeline of the head commit is `success`: merge directly, naming that commit, so that the
-  forge refuses if the head has moved since the reading;
-- the pipeline is `running` and is the one of the head commit: **arm** the merge (it merges when the
-  pipeline succeeds), naming the commit again, and **read the state again at once**;
-- the pipeline is `created` or `pending`: do not arm; read again when it runs. Arming on a pipeline
-  that has not started can merge immediately;
-- there is no pipeline, or it failed, or it is not the one of the head commit, or its state cannot
-  be read: that is a decision of the orchestrator, **never** an arming, and no merge on that reading.
+**Merging.** A human reviews the change, target branch, and diff on the forge, then approves the
+full head SHA. The daemon executes that approval of one SHA; it never decides. Enable arming
+explicitly by listing the GitLab host in `forge.json` under `arming.hosts`.
 
 ```sh
-# merge directly, pipeline green on <head sha>
-glab api --hostname <host> -X PUT "projects/<url-encoded path>/merge_requests/<n>/merge" -f sha=<head sha>
-# arm, pipeline running on <head sha>
-glab api --hostname <host> -X PUT "projects/<url-encoded path>/merge_requests/<n>/merge" -F merge_when_pipeline_succeeds=true -f sha=<head sha>
-# read it again at once: state, merge_when_pipeline_succeeds and sha
-glab api --hostname <host> "projects/<url-encoded path>/merge_requests/<n>"
+node scripts/forge-watch.mjs approve --repo /path/to/repo --change 7 --sha "$REVIEWED_SHA"
 ```
 
-The read is the proof: `opened` with `merge_when_pipeline_succeeds` true at the expected commit
-confirms the arming (one new attempt if it is `false`, after reading the head and the pipeline
-again), and a "merged" printed by a command is not a reading of `state`. A forge does not always
-require a green pipeline to merge: this precondition is the only guard of the arming, and it is never
-skipped. On GitHub the same rules apply, with the auto-merge of pull requests (`gh pr merge --auto
---match-head-commit <head sha>`), where the forge supports it and subject to the protection of the
-branch; none of this is done by the tools of this repository, which only read.
+On the approved head, the daemon arms when CI is `running`, merges when CI is `success`, and
+reads the change back after each write. Alternatively, `arm --repo <path> --change <n>`
+arms immediately without the daemon, only on a running pipeline at the head it reads, then
+subscribes to the outcome. Both commands default to the recorded orchestrator as subscriber;
+`--subscriber` overrides it.
+
+This is an accident guardrail, not a security boundary. The merge write is bound to the SHA;
+the target branch is not enforced. With `--repo` the commands warn when the change targets a
+branch other than a known `baseBranch`. GitHub (`gh`) is read-only.
+
+Known limits of the approval path:
+
+- Until the sessions registry is drained at the public side, a session of a fleet that calls the
+  vendored `forge-watch.mjs approve` directly is not refused: the guard reads the caller from its own
+  registry journal. This is a guardrail against accidents, not a security boundary.
+- A plain subscription made after an approval of the same change is a separate subscription and
+  also gets its own verdict. Subscribe first, then approve, to get a single verdict.
+- `registry-unreadable` fires on any invalid line of the registry journal (it fails closed).
+- `arming-disabled` after a successful arm (the host was removed from `arming.hosts`) is terminal,
+  and the change may still merge on the forge.
+- The retry budget of two `PUT`s is per subscription id, so a new `approve` after a terminal failure
+  gets a fresh budget. `actions.jsonl` is append-only and is not compacted.
+
+`approve` and `arm` can refuse with `stale-head`, `approval-by-session`, `registry-unreadable`,
+`change-not-open`, `change-unreadable`, `arming-disabled`, `arming-not-supported`,
+`subscriber-missing` or `precondition-not-met`. The watcher verdicts are `merged`, `failed`,
+`closed`, `not-found`, `expired`, `head-changed`, `arming-failed`, `merge-failed`, `no-pipeline`,
+`arming-disabled` and `conflict` (cause `conflict` or `rebase-required`). See
+[approval refusals](docs/session-registry.md#approval-refusals) and
+[verdicts](docs/session-registry.md#verdicts).
 
 Some things are never merged on the orchestrator's own word and wait for the human: a change that
 **breaks** a consumer, a hook or a guardrail that is active, a change **outside the scope** of the

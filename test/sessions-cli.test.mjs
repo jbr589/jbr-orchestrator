@@ -122,6 +122,7 @@ function policyValue(section, provider, key) {
 let tmp;
 let home;
 let registry;
+let stateFolder;
 let harnessDir;
 let fakeBin;
 let nonetBin;
@@ -184,6 +185,7 @@ before(() => {
   tmp = realpathSync(mkdtempSync(join(tmpdir(), 'magcc-cli-')));
   home = join(tmp, 'home');
   registry = join(tmp, 'registry');
+  stateFolder = join(tmp, 'state');
   harnessDir = join(tmp, 'harness');
   fakeBin = join(tmp, 'bin-faux');
   nonetBin = join(tmp, 'bin-nonet');
@@ -200,6 +202,7 @@ after(() => rmSync(tmp, { recursive: true, force: true }));
 
 beforeEach(() => {
   rmSync(registry, { recursive: true, force: true });
+  rmSync(stateFolder, { recursive: true, force: true });
   for (const file of readdirSync(harnessDir)) if (file !== 'claude') rmSync(join(harnessDir, file), { force: true });
   for (const file of readdirSync(fakeBin)) if (file !== 'gh' && file !== 'glab') rmSync(join(fakeBin, file), { force: true });
   rmSync(join(nonetBin, 'git-calls.log'), { force: true });
@@ -210,10 +213,11 @@ const HARNESS_BIN = () => join(harnessDir, 'claude');
 /** Spawn the command line. `env` entries set to undefined are removed; `nonet` puts the git wrapper first on the PATH. */
 function run(args, { env = {}, nonet = false, cwd = tmp } = {}) {
   const full = { ...process.env };
-  for (const key of Object.keys(full)) if (key.startsWith('MAGCC_SESSIONS_')) delete full[key];
+  for (const key of Object.keys(full)) if (key.startsWith('MAGCC_SESSIONS_') || key === 'MAGCC_STATE_DIR' || key === 'CLAUDE_CODE_SESSION_ID') delete full[key];
   Object.assign(full, {
     HOME: home,
     USERPROFILE: home,
+    MAGCC_STATE_DIR: stateFolder,
     MAGCC_SESSIONS_DIR: registry,
     MAGCC_SESSIONS_HARNESS_BIN: HARNESS_BIN(),
     MAGCC_SESSIONS_SETTINGS: settings,
@@ -763,6 +767,7 @@ describe('launch --confirm: the session is launched in the background and record
     assert.deepEqual(lines.map((line) => line['event']), ['orchestrator', 'launched']);
     assert.deepEqual(withoutTs(lines[1]), {
       schema: 1, event: 'launched', name: 'PLAN-T', ref: '1234abcd', sessionId: SID_T, pid: 100002, plan: join(c.wt, PLAN_REL), repo: c.repo, worktree: c.wt, state: 'working',
+      harness: 'claude-code', sessionNumber: 1,
     });
     assert.deepEqual(readdirSync(registry), ['journal.jsonl'], 'no entry file: the hooks write those');
   });
@@ -1642,7 +1647,7 @@ describe('launch: what a dry run needs, and what --confirm adds', () => {
     assert.equal(r.out, 'Launched PLAN-T (1234abcd). Follow it with "status"; close it with "close PLAN-T".\n');
     assert.match(r.err, /^warning: the session was launched but the harness does not list it yet: recorded without a session id$/m);
     const line = journalLines().filter((entry) => entry['event'] === 'launched').map(withoutTs);
-    assert.deepEqual(line, [{ schema: 1, event: 'launched', name: 'PLAN-T', ref: '1234abcd', plan: join(c.wt, PLAN_REL), repo: c.repo, worktree: c.wt, state: 'working' }]);
+    assert.deepEqual(line, [{ schema: 1, event: 'launched', name: 'PLAN-T', ref: '1234abcd', plan: join(c.wt, PLAN_REL), repo: c.repo, worktree: c.wt, state: 'working', harness: 'claude-code', sessionNumber: 1 }]);
   });
 });
 

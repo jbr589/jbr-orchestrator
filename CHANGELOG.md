@@ -5,7 +5,69 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [Unreleased]
+
+## [0.9.0] - 2026-12-21
+
+jbr-orchestrator 0.9.0 compiles with `@jbr589/magcc` 0.4.1. It adds opt-in approval of an exact change
+head with watcher arming, a single thread that the sessions write to and read from, and the relay of
+the questions that sessions ask their human.
+
+### Added
+
+- The thread: one append-only file in the state folder that carries the state of each session, the messages
+  they send each other, and a format for CI lines (reserved: the forge watcher does not write them
+  yet). `scripts/thread.mjs` is its command line (`whoami`, `say`, `signal`, `read`, `wait --me`);
+  `docs/thread.md` documents the format (one JSON line under 4,096 bytes, 21 kinds), the rotation and
+  the limits of the sender identity. Bodies are cleaned
+  before they are stored (known secret tokens become `[secret]`, control characters are removed); the
+  folders are `0700`, the files `0600`, and a symbolic link in place of a thread file is refused.
+- Every session that `sessions launch --confirm` starts gets a number: `S<n>` is its address in the
+  thread, numbers are never reused, and `S0` is the role of the orchestrator. The number is worked out
+  under an exclusive lock, so simultaneous launches never share one.
+- The `sessions` verbs `report`, `reply`, `write` and `deliver`. `report` files a result in the fixed
+  report format and never takes a sender (it is found from the current session); `reply` is the orchestrator
+  answering a session and `write` hands a brief to an OpenCode session as one turn; `deliver` hands a thread message to a session that cannot read the thread
+  itself. The child of a turn starts without the caller's session id, so a woken turn is found by its
+  worktree and does not sign as the orchestrator.
+- Opt-in GitLab `forge-watch approve` for one reviewed SHA and `forge-watch arm` for immediate
+  arming of its running pipeline. The daemon records its attempts in `actions.jsonl`, with write-ahead
+  retry tracking; an approval retires the plain subscription of the same change by the same subscriber,
+  so the journal holds one terminal verdict.
+- A versioned forge event stream with CI progress and change outcomes for GitLab and GitHub.
+  The watcher reports conflicts on watched changes without writing to the forge, and the monitor emits
+  `MERGED` for merged approvals.
+- `forge-watch unit --print` prints a systemd user unit without installing it.
+- `sessions close-after-merge` checks the numbered change against the configured base branch
+  (or the remote `HEAD`), then cleans the linked worktree of a matching session; it keeps unintegrated
+  tips, diverged bases and unmerged branches.
+- Schemas for the forge and repository configuration, and a pure configuration grammar. The repository
+  schema rejects `installCommand` as an unknown key: that key is reserved.
+- The questions that a session asks its human are recorded and relayed. Two hooks for Claude Code,
+  `question-asked` (before the question tool runs) and `question-answered` (after it ran), append cleaned
+  lines to `questions/asked.jsonl` and `questions/answered.jsonl` in the state folder (folder `0700`, files
+  `0600`). They are Node programs with no import but `node:` built-ins, and they always exit `0` with nothing
+  on standard output. The other targets lose them (see "What each target loses").
+- `sessions.mjs questions [--all] [--json]` lists the pending questions of the open sessions that the tool
+  launched (never the orchestrator), newest first. It writes nothing. Questions of OpenCode sessions are not
+  read until the adapter of that harness has the member for them.
+- The monitor reads the questions and the thread, and prints `QUESTION <name> — <header>`,
+  `MESSAGE <from> (<name>) <id> — <text>`, `SIGNAL <kind> <from> (<name>) <id>` and
+  `DELIVERY-FAILED <address> <id>`, each entry once (what a batch printed is kept by key in
+  `monitor/batches.jsonl`, member `seen`); with no cursor it replays the last 24 hours. For each message to
+  an open OpenCode session it runs `sessions.mjs deliver` at most every 30 seconds, for 30 minutes (not yet effective with the real OpenCode adapter, see "Changed").
+
+### Changed
+
+- Every `launched` line now records `harness` (the adapter id, `claude-code` or `opencode`), implicit Claude Code
+  launches included: the thread reads it to tell the sessions apart. Turns of a real OpenCode session are
+  refused `invalid-turn` until the verbs pass a model to the adapter.
+- The `forge-watch` heartbeat also carries `startedAt` and `codeRoot`, and a round reads the change and, at most
+  once per round, the pipeline jobs.
+- `docs/session-registry.md` and the README document the approval path and its known limits (direct approval
+  before the registry is drained, append-only `actions.jsonl`, retry budget per subscription id, arming
+  disabled after a successful arm) and the reduced plan-gate coverage.
+- Internal refactors with no behavior change: no host-like or e-mail-like literals are left in the sources.
 
 ## [0.8.0] - 2026-12-20
 

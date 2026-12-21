@@ -19,6 +19,7 @@ const ADAPTERS = new Map([
     parseLaunchOutput: claudeCode.parseLaunchOutput,
     stopArgv: claudeCode.stopArgv,
     permissionFiles: claudeCode.permissionFiles,
+    callerSessionId: claudeCode.callerSessionId,
     exitSteps: claudeCode.exitSteps,
     readSessionCard: claudeCode.readSessionCard,
     resumeArgv: ({ sessionId }) => {

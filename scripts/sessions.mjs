@@ -7,9 +7,15 @@
 //   node scripts/sessions.mjs list [--json] [--harness H]
 //   node scripts/sessions.mjs orchestrator [--json]  |  orchestrator --set --name N
 //   node scripts/sessions.mjs verdict --name N --closable | --remaining
+//   node scripts/sessions.mjs report --file F [--json]
+//   node scripts/sessions.mjs reply --name N --file F [--json]
+//   node scripts/sessions.mjs write --name N --file F [--wait] [--json]
+//   node scripts/sessions.mjs deliver --id f-<16 hex> [--json]
+//   node scripts/sessions.mjs questions [--all] [--json]
 //   node scripts/sessions.mjs status [--json]
 //   node scripts/sessions.mjs close <name> [--session-id S] [--check] [--json] [--base B] [--forge gh|glab|none]
 //   node scripts/sessions.mjs close-and-clean <name> [--session-id S] [--confirm] [--json] [--base B] [--forge gh|glab|none]
+//   node scripts/sessions.mjs close-after-merge --change <n> [--repo <path>]
 //
 // Every command takes --dir <folder>: the folder of the registry is --dir, else MAGCC_SESSIONS_DIR, else
 // ~/.magcc/sessions. Exit codes: 0 done, 1 refused or failed, 2 usage error.
@@ -20,10 +26,30 @@
 // removes the linked worktree of the session and its local branch (see below); every other command deletes
 // nothing, and no command ever deletes a branch of the remote.
 //   launch    without --confirm it prints the command and writes nothing; with --confirm it starts the
-//             session in the background and appends a `launched` line
+//             session in the background and appends a `launched` line, which carries the number of the session
+//             (`sessionNumber`, the `S<n>` address of the thread), its `harness` and, when the command runs inside a
+//             session, `launcherSessionId`. The number is given under a lock and kept in `<state folder>/sessions/`
+//             (`number.lock`, `number.high`): the registry folder never holds more than the journal and the hook entries
 //   orchestrator --set   appends an `orchestrator` line (the address that sessions report to); without
 //             --set it only reads that address
 //   verdict   appends a `verdict` line
+//   report    a session tells its launcher (else the orchestrator) that its work is done, blocked or in question: it reads a
+//             file of fixed English labels (`Verdict:`, `MR:`, `SHA:`, `Integration:`, `Open points:`, `Detail:`), appends a
+//             `report` line to the journal and one state line to the thread (`WAITING_CI`, `DONE`, `BLOCKED` or `QUESTION`),
+//             and, for a `done` report of a change of its own repository, subscribes the orchestrator to the merge of the
+//             change in the forge watcher. The sender is found, never typed. A refusal writes nothing
+//   reply     the orchestrator answers a session: a MESSAGE of the thread for a Claude session (`PENDING:` when it has no armed
+//             wait), one turn of the session for an OpenCode session
+//   write     hands a brief to an OpenCode session as one turn of that session (`--wait` waits for the turn)
+//   deliver   delivers a MESSAGE of the thread to each open, numbered OpenCode recipient (one turn each; idempotent)
+//             A turn needs the `turnArgv` member of the adapter of the harness; without it the verbs refuse
+//             `harness-not-supported` and write nothing. The adapter of OpenCode has one, but it needs a model that the verbs do not pass
+//             yet: its turns are refused `invalid-turn`, also writing nothing. The turns, their slot files and their logs live in the state folder
+//   questions lists the questions that the sessions of the tool asked their human and that nobody answered yet (with --all, the
+//             answered ones too), newest first: the session name, the header of the question and its time. It reads the two
+//             files that the question hooks write (`<state folder>/questions/asked.jsonl` and `answered.jsonl`) and the journal,
+//             and writes nothing. Only the open sessions that the tool launched count, never the orchestrator. The questions of
+//             an OpenCode session are not read: they need the adapter of that harness, which has no member for them yet
 //   status    prints the state of every session and appends a `state` line for each launched session
 //             whose state changed since the last line that recorded it
 //   close     asks the guard; with --check it only answers and writes nothing; otherwise a refusal
@@ -61,13 +87,16 @@
 // the other commands read. With MAGCC_SESSIONS_TEST=1, three more overrides are honoured by `close-and-clean`:
 // MAGCC_SESSIONS_TEST_STOP_WAIT_MS (the wait for a stopped session, in milliseconds), MAGCC_SESSIONS_TEST_PROC_DIR
 // (a folder that stands for /proc) and MAGCC_SESSIONS_TEST_SELF_PID (the process that starts the chain of parents).
+// MAGCC_SESSIONS_TEST_NUMBER_LOCK_WAIT_MS (the bounded wait of the number lock of `launch`, in milliseconds) counts in test mode too,
+// and so does MAGCC_SESSIONS_TEST_ADAPTERS: the path of a module whose default export maps a harness id to an adapter; it replaces
+// the adapter table for `reply`, `write` and `deliver`.
 
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { isSafeExecutable, parseConfig, sessionsSchema } from './lib/config-core.mjs';
@@ -76,13 +105,26 @@ import { adapterFor } from './lib/harness/index.mjs';
 import { attachArgv, CAPTURE_LINES_MAX, createRunner, resumeSelection, sameWindow } from './lib/runner/tmux.mjs';
 import { runTerminal } from './lib/terminal/command.mjs';
 import {
-  LAUNCH_TIERS, PROMPT_MAX, STOP_WAIT_MS, addDirGuard, cleanGuard, closeBranches, closeCandidates, closeGuard, collectCommands, discoveryCommands,
+  LAUNCH_TIERS, PROMPT_MAX, STOP_WAIT_MS, addDirGuard, afterMergeChange, afterMergeDirtyPath, cleanGuard, closeBranches, closeCandidates, closeGuard, collectCommands, discoveryCommands,
   factsFromCollect, forgeFromRemote, hasProcessAncestor, isIntegrated, journalEvent, journalPath, judgeChanges, lastActiveStateTs, lastVerdict,
   latestTimestamp, orchestratorAddress, parentPid, parseJournal, parsePolicyOverlay, parseWorktreesPorcelain, permissionGuard, promptSuffix, readPolicy,
   reasonAdvice, serializeLine, snapshot, stateChanges, validBranchName, validatePrompt,
 } from './lib/sessions-core.mjs';
+import { deliveryRecipients, deliveryText, openTargets } from './lib/message-core.mjs';
+import { parseLines, questionList } from './lib/questions-core.mjs';
+import { parseReport, reportRecipient, reportSummary, subscriptionFor } from './lib/report-core.mjs';
 import { parsePrices, taskCost } from './lib/task-cost-core.mjs';
+import { ID_RE as THREAD_ID_RE, ThreadRefusal, buildLine, reportKind } from './lib/thread-core.mjs';
+import { nextSessionNumber, orchestratorOf, resolveThreadSender, threadSessions } from './lib/thread-identity.mjs';
+import {
+  appendDelivery, appendLine, deliveryState, numberDirectory, readHighMark, readPresence, readThread, threadPaths, withNumberLock, writeHighMark,
+} from './lib/thread-io.mjs';
+import { classifyHttp, readHttpResponse, validateChange } from './lib/forge-watch-core.mjs';
+import { readRepositoryConfig } from './lib/forge-config-io.mjs';
+import { changeArgv as githubChangeArgv } from './lib/forge/gh.mjs';
+import { changeArgv as gitlabChangeArgv } from './lib/forge/glab.mjs';
 import { APP_FOLDER, stateRoot } from './lib/state-dir.mjs';
+import { withTurnSlot } from './lib/turn-io.mjs';
 
 const STALE_MS = 24 * 60 * 60 * 1000;
 const STATUSES = ['open', 'ended'];
@@ -99,6 +141,11 @@ const USAGE = `usage: node scripts/sessions.mjs <command> [options]
   list [--json] [--harness H]
   orchestrator [--json]  |  orchestrator --set --name N
   verdict --name N --closable | --remaining
+  report --file F [--json]
+  reply --name N --file F [--json]
+  write --name N --file F [--wait] [--json]
+  deliver --id f-<16 hex> [--json]
+  questions [--all] [--json]
   status [--json]
   open --name N --launcher F
   view --name N [--lines N]
@@ -106,6 +153,7 @@ const USAGE = `usage: node scripts/sessions.mjs <command> [options]
   attach
   close <name> [--session-id S] [--check] [--json] [--base B] [--forge gh|glab|none]
   close-and-clean <name> [--session-id S] [--confirm] [--json] [--base B] [--forge gh|glab|none]
+  close-after-merge --change <n> [--repo <path>]
 
 Every command takes --dir <folder> (else MAGCC_SESSIONS_DIR, else ~/.magcc/sessions).
 Every command takes --config <file> (else MAGCC_SESSIONS_CONFIG, else the user configuration).
@@ -126,6 +174,8 @@ function readEnvironment() {
     MAGCC_SESSIONS_TEST_STOP_WAIT_MS: stopWait,
     MAGCC_SESSIONS_TEST_PROC_DIR: procDir,
     MAGCC_SESSIONS_TEST_SELF_PID: selfPid,
+    MAGCC_SESSIONS_TEST_ADAPTERS: testAdapters,
+    CLAUDE_CODE_SESSION_ID: launcher,
   } = env;
   const testMode = testFlag === '1';
   // The three overrides of `close-and-clean` count in test mode only.
@@ -143,6 +193,8 @@ function readEnvironment() {
     stopWaitMs: testMode && stopWait !== undefined && Number.isInteger(waitMs) && waitMs >= 0 ? waitMs : STOP_WAIT_MS,
     procDir: testMode && procDir ? procDir : '/proc',
     selfPid: testMode && selfPid !== undefined && Number.isInteger(fakeSelf) && fakeSelf > 0 ? fakeSelf : ownPid,
+    launcherSessionId: launcher || null,
+    testAdapters: testMode && testAdapters ? testAdapters : null,
   };
 }
 
@@ -472,7 +524,7 @@ function formatLine(session) {
 // ---------------------------------------------------------------------------------------------
 // The journal and the harness
 
-function readJournal(ctx) {
+function readJournal(ctx, { quiet = false } = {}) {
   let text = '';
   try {
     text = readFileSync(journalPath(ctx.dir), 'utf8');
@@ -480,7 +532,7 @@ function readJournal(ctx) {
     // No journal yet: nothing was recorded.
   }
   const { entries, warnings } = parseJournal(text);
-  for (const line of warnings) err(display`${line}\n`);
+  if (!quiet) for (const line of warnings) err(display`${line}\n`);
   return entries;
 }
 
@@ -512,6 +564,26 @@ function appendEvent(ctx, fields) {
   mkdirSync(ctx.dir, { recursive: true, mode: 0o700 });
   appendFileSync(journalPath(ctx.dir), serializeLine(line), { encoding: 'utf8', mode: 0o600 });
   return line;
+}
+
+/**
+ * Appends the `launched` line of a session with its number. The journal is read again, the number is worked out, the line is
+ * appended and the high mark is written, all under the number lock (a leaf lock: nothing else is taken, no process is started).
+ * A lock that stays taken is refused after the session was started: the message says that the session runs unrecorded.
+ */
+function appendLaunched(ctx, fields) {
+  const directory = numberDirectory(process.env);
+  try {
+    return withNumberLock(directory, () => {
+      const number = nextSessionNumber(readJournal(ctx, { quiet: true }), readHighMark(directory));
+      const line = appendEvent(ctx, { ...fields, sessionNumber: number });
+      if (line) writeHighMark(directory, number);
+      return line;
+    }, { env: process.env });
+  } catch (error) {
+    if (error instanceof ThreadRefusal) throw new Refusal(error.code, `${error.message}; the session was started but no line was recorded: it runs unregistered`);
+    throw error;
+  }
 }
 
 /**
@@ -879,10 +951,8 @@ async function cmdLaunch(ctx, values) {
     sleep(800);
   }
   if (!found) warn('the session was launched but the harness does not list it yet: recorded without a session id');
-  const line = appendEvent(ctx, {
+  const line = appendLaunched(ctx, {
     event: 'launched',
-    // Implicit Claude Code launches retain the journal shape of existing background launches.
-    harness: values.harness === undefined ? undefined : adapter.id,
     name,
     ref: found?.['ref'] ?? ref ?? undefined,
     sessionId: found?.['sessionId'],
@@ -891,10 +961,12 @@ async function cmdLaunch(ctx, values) {
     repo,
     worktree,
     state: found?.['state'] ?? 'working',
+    harness: adapter.id,
+    launcherSessionId: ctx.launcherSessionId ?? undefined,
   });
   if (!line) return 1;
   const shown = found?.['ref'] ?? ref;
-  if (json) printJson({ confirmed: true, ...summary, ref: shown ?? null, sessionId: found?.['sessionId'] ?? null });
+  if (json) printJson({ confirmed: true, ...summary, ref: shown ?? null, sessionId: found?.['sessionId'] ?? null, sessionNumber: line['sessionNumber'] });
   else out(display`Launched ${name} (${shown ?? 'short id unknown'}). Follow it with "status"; close it with "close ${name}".\n`);
   return 0;
 }
@@ -1615,6 +1687,456 @@ function cmdCleanClose(ctx, values, positionals) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// report, reply, write, deliver: the messages between sessions
+
+const newLineId = () => `f-${randomBytes(8).toString('hex')}`;
+
+/** The real top folder of the git worktree of the current folder, or `null`. */
+function currentWorktree(ctx) {
+  const probe = execute(ctx, ['git', 'rev-parse', '--show-toplevel']);
+  const top = probe.out.trim();
+  return probe.code === 0 && isAbsolute(top) ? realOrRaw(top) : null;
+}
+
+/**
+ * Who is calling: never typed, found from the journal. A Claude caller whose id is in no journal line is `not-registered` (it was
+ * not launched by this tool), except while a session launched without an id waits to be bound (then the repair is named).
+ */
+function resolveCaller(ctx, entries, hookEntries) {
+  const claudeSessionId = ctx.launcherSessionId ?? undefined;
+  try {
+    return resolveThreadSender({ claudeSessionId, worktree: claudeSessionId ? null : currentWorktree(ctx) }, entries, hookEntries);
+  } catch (error) {
+    const waiting = threadSessions(entries).sessions.some((session) => session.open && session.lateBinding && session.harness === 'claude');
+    if (error instanceof ThreadRefusal && error.code === 'sender-unresolved' && claudeSessionId && !waiting) {
+      throw new Refusal('not-registered', 'this session was not launched by the sessions tool: its id is in no line of the journal');
+    }
+    throw error;
+  }
+}
+
+function readMessageFile(file) {
+  let text;
+  try {
+    text = readFileSync(resolve(file), 'utf8');
+  } catch {
+    throw new Refusal('prompt-unreadable', `--file cannot be read (${file})`);
+  }
+  if (text.trim() === '') throw new Refusal('prompt-empty', '--file is empty');
+  return text.trimEnd();
+}
+
+/** The `origin` of a worktree read as a forge remote (`forgeFromRemote`), or `null`. */
+function originOf(ctx, worktree) {
+  const remote = git(ctx, ['-C', worktree, 'remote', 'get-url', 'origin']);
+  return remote.code === 0 ? forgeFromRemote(remote.out.trim()) : null;
+}
+
+/** Subscribes the orchestrator to the merge of a change through the forge watcher; a failure only warns (the report is written). */
+function subscribeOrchestrator(ctx, target, subscriber) {
+  const watcher = join(TOOL_ROOT, 'scripts', 'forge-watch.mjs');
+  const run = execute(ctx, [
+    process.execPath, watcher, 'subscribe', '--forge', target.forge, '--host', target.host, '--project', target.project,
+    '--change', String(target.change), '--until', 'merged', '--subscriber', subscriber,
+  ], { timeoutMs: 15_000 });
+  if (run.code !== 0) {
+    warn(`the orchestrator could not be subscribed to ${target.project} !${target.change} (${(run.err || `exit ${run.code}`).trim().split('\n')[0].slice(0, 200)}): subscribe by hand with forge-watch.mjs subscribe`);
+  }
+}
+
+function cmdReport(ctx, values) {
+  const { file, json, name, from } = values;
+  if (name !== undefined || from !== undefined) throw new Usage('report: the sender is never typed (there is no --name or --from); it is found from the current session');
+  if (!file) throw new Usage('report: --file is required');
+  let text;
+  try {
+    text = readFileSync(resolve(file), 'utf8');
+  } catch {
+    throw new Refusal('report-unreadable', `--file cannot be read (${file})`);
+  }
+  const report = parseReport(text);
+  const entries = readJournal(ctx);
+  const sender = resolveCaller(ctx, entries, readHookEntries(ctx));
+  if (sender.role === 'orchestrator') throw new Refusal('orchestrator-cannot-report', 'the orchestrator does not send a report');
+  const recipient = reportRecipient(entries, sender);
+  if (!recipient) throw new Refusal('orchestrator-unresolved', 'no orchestrator address is registered: run "orchestrator --set --name <name>" first, then send the report again');
+  if (recipient.warning) warn(recipient.warning);
+  const registered = threadSessions(entries).sessions.filter((session) => session.number === sender.number).at(-1);
+
+  const { change } = report;
+  const record = buildLine({
+    id: newLineId(), ts: new Date().toISOString(), from: sender.address, session_id: sender.session_id, harness: sender.harness,
+    writer: 'command', kind: reportKind({ verdict: report.verdict, mr: change }),
+    mr: change ? { project: change.project, number: change.number } : null, sha: report.sha, body: report.openPoints,
+  });
+  let subscription = null;
+  if (report.verdict === 'done' && change) {
+    const worktrees = [registered?.worktree, currentWorktree(ctx)].filter(Boolean);
+    const origin = Array.from(worktrees, (worktree) => originOf(ctx, worktree)).find(Boolean) ?? null;
+    subscription = subscriptionFor(change, origin);
+    if (subscription.warning) warn(subscription.warning);
+  }
+
+  // Everything is checked: now write. The thread first (its lock may refuse), then the journal, then the watcher.
+  appendLine(threadPaths(process.env), record, { env: process.env });
+  const line = appendEvent(ctx, {
+    event: 'report', name: sender.name, ref: registered?.ref ?? undefined, sessionId: sender.session_id, to: recipient.name,
+    summary: reportSummary(report), detail: report.detail ?? undefined,
+  });
+  if (!line) warn('the report event was not recorded in the journal');
+  if (subscription?.subscribe) subscribeOrchestrator(ctx, subscription.subscribe, orchestratorOf(entries).current.name);
+  if (recipient.direction === 'to-launcher') {
+    err(display`PENDING: report ${record.id} is addressed to ${recipient.name} (${recipient.address}), the session that launched this one, not to the orchestrator: tell it yourself, for example with "node ${join(TOOL_ROOT, 'scripts', 'thread.mjs')} say ${recipient.address} --file <file>"\n`);
+  }
+  if (json) printJson({ id: record.id, to: recipient.name, kind: record.kind });
+  else out(display`${record.id}\n`);
+  return 0;
+}
+
+/** The one open session of the tool called `name`, or a refusal. */
+function singleTarget(entries, name) {
+  const targets = openTargets(entries, name);
+  if (targets.length === 0) throw new Refusal('target-not-found', `no open session of the tool is called "${name}"`);
+  if (targets.length > 1) throw new Refusal('target-ambiguous', `${targets.length} open sessions are called "${name}"`);
+  return targets[0];
+}
+
+/**
+ * The adapter that can start a turn of a session of this harness: the one of the test seam (test mode only), else the one of the
+ * table of the tool. `null` when there is none, or when it has no `turnArgv` (the verbs then refuse `harness-not-supported`).
+ */
+async function turnAdapter(ctx, harnessId) {
+  let adapter = null;
+  if (ctx.testAdapters) {
+    const adapters = (await import(pathToFileURL(resolve(ctx.testAdapters)).href)).default;
+    adapter = isObjectLike(adapters) && Object.hasOwn(adapters, harnessId) ? adapters[harnessId] : null;
+  } else {
+    adapter = adapterFor(harnessId);
+  }
+  return typeof adapter?.turnArgv === 'function' ? adapter : null;
+}
+
+const isObjectLike = (value) => value !== null && typeof value === 'object';
+
+function requireTurnAdapter(adapter, harnessId) {
+  if (!adapter) throw new Refusal('harness-not-supported', `the adapter of the harness "${harnessId}" cannot start a turn of a session here`);
+}
+
+/** The text of a turn: the message, then the instructions of the tool. Refuses a prompt that one argument cannot carry. */
+function turnPrompt(text, name) {
+  const prompt = `${text}${promptSuffix({ toolPath: TOOL_ROOT, name })}`;
+  const check = validatePrompt(prompt);
+  if (!check.ok) throw new Refusal(check.reason, `the final prompt (text plus instructions) must be non-empty, without NUL, and at most ${PROMPT_MAX} bytes`);
+  return prompt;
+}
+
+/**
+ * Starts one turn of an OpenCode session through its adapter, under the slot of that session (`session-busy` while a turn runs).
+ * `beforeStart` runs once the slot is ours and nothing refused, right before the start. The `working` state of the session is
+ * recorded just before the start: a send attempt invalidates any earlier verdict.
+ */
+async function startTurn(ctx, adapter, session, prompt, { beforeStart } = {}) {
+  let argv;
+  try {
+    argv = adapter.turnArgv({ sessionId: session.sessionId, prompt });
+  } catch (error) {
+    throw new Refusal('invalid-turn', `the adapter could not build the command of the turn: ${error?.message ?? error}`);
+  }
+  if (!Array.isArray(argv) || argv.length === 0 || argv.some((word) => typeof word !== 'string' || word === '' || word.includes('\u0000'))) {
+    throw new Refusal('invalid-turn', 'the adapter did not return a command (a list of words)');
+  }
+  let cwd;
+  try {
+    if (session.worktree && statSync(session.worktree).isDirectory()) cwd = session.worktree;
+  } catch {
+    // Missing: warned below.
+  }
+  if (cwd === undefined) warn(`the worktree of ${session.name} is not a folder here; the turn starts in the current folder`);
+  return withTurnSlot(process.env, session.sessionId, (slot) => {
+    beforeStart?.();
+    appendEvent(ctx, { event: 'state', name: session.name, ref: session.ref ?? undefined, sessionId: session.sessionId, state: 'working' });
+    return slot.start({ argv, cwd });
+  });
+}
+
+/** What `write` and `reply` do with an OpenCode session: one turn. Without `--wait` the command ends and the turn goes on. */
+async function handToOpencode(ctx, session, text, { wait, json, verb }) {
+  const adapter = await turnAdapter(ctx, 'opencode');
+  requireTurnAdapter(adapter, 'opencode');
+  if (session.sessionId === null) throw new Refusal('target-not-found', `${session.name} has no recorded session id: run "status" once the harness lists it`);
+  const turn = await startTurn(ctx, adapter, session, turnPrompt(text, session.name));
+  if (json) printJson({ name: session.name, delivery: 'turn', pid: turn.pid, log: turn.log });
+  else out(display`${verb === 'reply' ? 'Reply' : 'Message'} handed to ${session.name} (pid ${turn.pid}); log: ${turn.log}\n`);
+  if (!wait) {
+    turn.detach();
+    return 0;
+  }
+  const code = await turn.exited;
+  if (code !== 0) err(display`The turn failed (exit ${code}); log: ${turn.log}\n`);
+  return code === 0 ? 0 : 1;
+}
+
+async function cmdReply(ctx, values) {
+  const { name, file, json } = values;
+  if (!name || !file) throw new Usage('reply: --name and --file are required');
+  const entries = readJournal(ctx);
+  const caller = ctx.launcherSessionId;
+  if (!caller || !orchestratorOf(entries).lineage.has(caller)) throw new Refusal('not-orchestrator', 'only a session of the lineage of the orchestrator can reply');
+  const target = singleTarget(entries, name);
+  if (target.harness === 'opencode') return handToOpencode(ctx, target, readMessageFile(file), { wait: false, json, verb: 'reply' });
+  if (target.number === null) throw new Refusal('target-unnumbered', `${name} has no number (it was launched before numbers existed): it cannot read the thread`);
+  const address = `S${target.number}`;
+  const record = buildLine({
+    id: newLineId(), ts: new Date().toISOString(), from: 'S0', session_id: caller, harness: 'claude', writer: 'command',
+    kind: 'MESSAGE', to: [address], body: readMessageFile(file),
+  });
+  const paths = threadPaths(process.env);
+  appendLine(paths, record, { env: process.env });
+  const waiting = target.sessionId !== null && readPresence(paths, address)?.session_id === target.sessionId;
+  if (!waiting) err(display`PENDING: ${record.id} is in the thread for ${address} (${name}), which has no armed wait: it reads the answer when it next runs "thread.mjs wait", or tell it so yourself\n`);
+  if (json) printJson({ id: record.id, delivery: 'thread', to: address });
+  else out(display`${record.id}: reply written to the thread for ${address}${waiting ? ' (wait armed)' : ''}\n`);
+  return 0;
+}
+
+async function cmdWrite(ctx, values) {
+  const { name, file, wait, json } = values;
+  if (!name || !file) throw new Usage('write: --name and --file are required');
+  const target = singleTarget(readJournal(ctx), name);
+  if (target.harness !== 'opencode') throw new Refusal('target-not-opencode', `${name} is not an OpenCode session: a Claude session reads the thread, answer it with "reply"`);
+  return handToOpencode(ctx, target, readMessageFile(file), { wait: Boolean(wait), json, verb: 'write' });
+}
+
+/** Delivers one thread MESSAGE to one OpenCode recipient: `{ delivered, reason?, pid?, log? }`. Never throws for a refusal. */
+async function deliverOne(ctx, paths, message, entries, { address, session }, adapter) {
+  if (!session) return { delivered: false, reason: 'target-not-found' };
+  const state = deliveryState(paths, message.id, address);
+  if (state === 'sent') return { delivered: false, reason: 'already-delivered' };
+  if (state === 'attempted') return { delivered: false, reason: 'delivery-uncertain' };
+  if (!adapter) return { delivered: false, reason: 'harness-not-supported' };
+  const record = (outcome) => appendDelivery(paths, { id: message.id, to: address, session_id: session.sessionId, state: outcome });
+  let attempted = false;
+  try {
+    const prompt = turnPrompt(deliveryText(message, entries), session.name);
+    const turn = await startTurn(ctx, adapter, session, prompt, { beforeStart: () => { record('attempted'); attempted = true; } });
+    try {
+      record('sent');
+    } catch (error) {
+      warn(`the turn for ${address} started but its confirmation could not be recorded: ${error.message}`);
+    }
+    turn.detach();
+    return { delivered: true, pid: turn.pid, log: turn.log };
+  } catch (error) {
+    const reason = error instanceof ThreadRefusal ? error.code : error instanceof Refusal ? error.refusal : null;
+    if (reason === null) throw error;
+    if (!attempted) return { delivered: false, reason };
+    try {
+      record('failed');
+    } catch (failure) {
+      warn(`the delivery to ${address} failed and could not be recorded: ${failure.message}`);
+    }
+    return { delivered: false, reason: 'envoi-opencode' };
+  }
+}
+
+async function cmdDeliver(ctx, values) {
+  const { id, json } = values;
+  if (!id) throw new Usage('deliver: --id <f-id> is required');
+  if (!THREAD_ID_RE.test(id)) throw new Usage('deliver: --id must look like f-<16 hex>');
+  const paths = threadPaths(process.env);
+  const { records, warnings } = readThread(paths);
+  for (const line of warnings) err(display`${line}\n`);
+  const message = records.find((record) => record.id === id);
+  if (!message) throw new Refusal('message-not-found', `no thread line has the id ${id}`);
+  if (message.kind !== 'MESSAGE') throw new Refusal('not-a-message', `${id} is a ${message.kind} line, not a MESSAGE`);
+  const entries = readJournal(ctx);
+  // Only OpenCode recipients are delivered here: S0 and the Claude sessions read the thread themselves.
+  const recipients = deliveryRecipients(message, entries);
+  if (recipients.length === 0) throw new Refusal('target-not-opencode', `${id} has no OpenCode recipient`);
+  const adapter = await turnAdapter(ctx, 'opencode');
+  const results = [];
+  for (const recipient of recipients) results.push({ address: recipient.address, ...await deliverOne(ctx, paths, message, entries, recipient, adapter) });
+  const failed = results.filter((result) => !result.delivered && result.reason !== 'already-delivered');
+  if (json) printJson({ id: message.id, results });
+  else {
+    for (const result of results) {
+      if (result.delivered) out(display`${result.address}: delivered (pid ${result.pid}); log: ${result.log}\n`);
+      else if (result.reason === 'already-delivered') out(display`${result.address}: already delivered\n`);
+      else err(display`${result.address}: not delivered (${result.reason})\n`);
+    }
+  }
+  return failed.length > 0 ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// questions: what the sessions ask their human (read only)
+
+function readTextOrEmpty(file) {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function cmdQuestions(ctx, values) {
+  const { all, json } = values;
+  const folder = join(stateRoot(process.env), 'questions');
+  const list = questionList({
+    askedLines: parseLines(readTextOrEmpty(join(folder, 'asked.jsonl'))),
+    answeredLines: parseLines(readTextOrEmpty(join(folder, 'answered.jsonl'))),
+    entries: readJournal(ctx),
+    all: all === true,
+  });
+  if (json) printJson(list);
+  else if (list.length === 0) out(all ? '(no question)\n' : '(no pending question)\n');
+  else out(`${Array.from(list, (item) => display`${item.name}  ${item.header}  ${item.ts}${item.answered ? '  answered' : ''}`).join('\n')}\n`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// close-after-merge
+
+function cmdCloseAfterMerge(ctx, values) {
+  const change = Number(values.change);
+  if (!/^\d+$/.test(values.change ?? '') || !validateChange(change)) throw new Usage('--change needs a positive integer');
+  const adapter = requireAdapter(values);
+  const refuse = (reason, detail = reason) => { throw new Refusal(reason, detail); };
+  if (ctx.overrideActive && !ctx.testMode) refuse('test-override', 'test overrides require MAGCC_SESSIONS_TEST=1');
+
+  const common = git(ctx, ['-C', resolve(values.repo ?? process.cwd()), 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const commonDir = common.out.trim();
+  if (common.code !== 0 || !isAbsolute(commonDir) || basename(commonDir) !== '.git') refuse('repository-unreadable');
+  const repo = realOrRaw(dirname(commonDir));
+  const { config, error } = readRepositoryConfig(repo);
+  if (error) refuse('config-refused', error);
+  const origin = git(ctx, ['-C', repo, 'config', '--get', 'remote.origin.url']);
+  const forge = origin.code === 0 ? forgeFromRemote(origin.out.trim()) : null;
+  if (!forge || forge.forge === 'local') refuse('forge-unreadable');
+
+  let base = config.baseBranch;
+  if (base === undefined) {
+    const remoteHead = git(ctx, ['-C', repo, 'ls-remote', '--symref', 'origin', 'HEAD']);
+    base = remoteHead.code === 0 ? /^ref: refs\/heads\/([^\t]+)\tHEAD$/m.exec(remoteHead.out)?.[1] : undefined;
+  }
+  if (!base || git(ctx, ['-C', repo, 'check-ref-format', `refs/heads/${base}`]).code !== 0) refuse('base-branch-unreadable');
+  const argv = forge.forge === 'glab'
+    ? gitlabChangeArgv({ host: forge.host, project: forge.path, change })
+    : githubChangeArgv({ host: ['github', 'com'].join('.'), project: `${forge.owner}/${forge.repo}`, change });
+  const result = execute(ctx, argv);
+  const response = readHttpResponse(result.out);
+  if (classifyHttp({ code: result.code, response }).kind !== 'ok') refuse('change-unreadable');
+  const approved = afterMergeChange(forge.forge, response.body, base);
+  if (approved.reason) refuse(approved.reason);
+  const { branch } = approved;
+  if (git(ctx, ['-C', repo, 'check-ref-format', `refs/heads/${branch}`]).code !== 0) refuse('change-unreadable');
+
+  let journal;
+  try {
+    journal = parseJournal(readFileSync(journalPath(ctx.dir), 'utf8'));
+  } catch (failure) {
+    if (failure.code !== 'ENOENT') refuse('registry-unreadable');
+    journal = { entries: [], warnings: [] };
+  }
+  if (journal.warnings.length > 0) refuse('registry-unreadable');
+  const { entries } = journal;
+  const worktrees = repoWorktrees(ctx, repo);
+  if (!worktrees?.length) refuse('repository-unreadable');
+  const launched = entries.filter((entry) => entry.event === 'launched' && entry.repo && entry.worktree
+    && realOrRaw(entry.repo) === repo && (entry.branch === branch || (!entry.branch
+      && worktrees.some((item) => item.path === realOrRaw(entry.worktree) && item.branch === branch))));
+  if (launched.length === 0) {
+    out(`nothing closed: no session on ${branch}\n`);
+    return 0;
+  }
+
+  const live = readLive(ctx, adapter);
+  if (!live.readable) refuse('facts-unreadable');
+  const { sessions, orchestrator } = snapshot(entries, [], live.sessions);
+  const targets = sessions.filter((session) => launched.some((entry) => entry.sessionId
+    ? entry.sessionId === session.sessionId
+    : entry.ref ? entry.ref === session.ref : entry.name === session.name && entry.ts === session.launchedAt));
+  const paths = new Set(launched.map((entry) => realOrRaw(entry.worktree)));
+  const open = targets.filter((session) => session.state !== 'closed');
+  if (targets.length === 0 || paths.size !== 1 || open.length > 1) refuse('session-ambiguous');
+  const [wt] = paths;
+  const caller = adapter.callerSessionId(process.env);
+  for (const session of targets) {
+    if ((caller && session.sessionId === caller)
+      || (orchestrator && (session.name === orchestrator.name
+        || (session.sessionId && session.sessionId === orchestrator.sessionId)
+        || (session.pid && session.pid === orchestrator.pid)))) refuse('self');
+    if (session.pid) {
+      const holds = hasProcessAncestor(session.pid, ctx.selfPid, (pid) => parentPid(readProcStat(ctx, pid)));
+      if (holds === true) refuse('self');
+      if (holds === null) refuse('facts-unreadable');
+    }
+  }
+  const [primary] = worktrees;
+  if (wt === primary.path || !worktrees.some((item) => item.path === wt && item.branch === branch)) refuse('not-linked-worktree');
+  if (sessions.some((session) => !targets.includes(session) && session.state !== 'closed'
+    && session.worktree && realOrRaw(session.worktree) === wt)) refuse('worktree-shared');
+
+  const readTip = () => {
+    const current = git(ctx, ['-C', wt, 'branch', '--show-current']);
+    const head = git(ctx, ['-C', wt, 'rev-parse', 'HEAD']);
+    if (current.code !== 0 || current.out.trim() !== branch || head.code !== 0 || !HEAD_SHA.test(head.out.trim())) refuse('worktree-changed');
+    return head.out.trim();
+  };
+  const checkClean = () => {
+    const status = git(ctx, ['-C', wt, 'status', '--porcelain', '-z', '--ignored=matching', '--untracked-files=all', '--ignore-submodules=none']);
+    if (status.code !== 0) refuse('facts-unreadable');
+    const dirty = afterMergeDirtyPath(status.out);
+    if (dirty !== null) refuse('worktree-dirty', `worktree-dirty: ${dirty}`);
+  };
+
+  if (execute(ctx, ['git', '-C', repo, 'fetch', 'origin'], { timeoutMs: 120_000 }).code !== 0) refuse('fetch-failed');
+  const headSha = readTip();
+  checkClean();
+  const ancestor = git(ctx, ['-C', repo, 'merge-base', '--is-ancestor', headSha, `refs/remotes/origin/${base}`]);
+  if (ancestor.code !== 0) refuse(ancestor.code === 1 ? 'not-integrated' : 'facts-unreadable');
+  const target = open[0] ?? targets[0];
+  const shared = worktreeShared(live.sessions.filter((session) => !targets.some((item) => item.sessionId === session.sessionId)), target, wt);
+  const branchQuery = collectCommands({ repo, forge, base, branches: [{ name: branch }] }).find(({ key }) => key.startsWith('change:'));
+  const branchResult = execute(ctx, [...branchQuery.argv.slice(0, -1), '-i', branchQuery.argv.at(-1)]);
+  const branchResponse = readHttpResponse(branchResult.out);
+  const branchChanges = judgeChanges(forge.forge, branchResponse?.status === 200 ? branchResponse.body : null, { branch, base });
+  const guard = cleanGuard({
+    state: target.state, linked: true, shared, clean: true, protectedBranch: [...PROTECTED_BRANCHES, base].includes(branch),
+    change: { ...branchChanges, merged: approved.change.merged }, headSha, ancestorOfBase: true, otherWork: false,
+  });
+  if (!guard.ok) refuse(guard.reasons[0], guard.reasons.join(', '));
+
+  if (open.length > 0) {
+    if (OCCUPYING_STATES.includes(target.state)) {
+      if (!target.pid || !target.ref) refuse('facts-unreadable');
+      const stopped = execute(ctx, adapter.stopArgv(target.ref), { harness: true });
+      if (stopped.code !== 0 || !waitForStop(ctx, adapter, target.sessionId)) refuse('stop-failed');
+    }
+    appendEvent(ctx, { event: 'closed', name: target.name, ref: target.ref ?? undefined, sessionId: target.sessionId ?? undefined, state: 'closed' });
+  }
+  if (readTip() !== headSha) refuse('worktree-changed');
+  checkClean();
+  const removed = execute(ctx, ['git', '-C', repo, 'worktree', 'remove', wt], { timeoutMs: 120_000 });
+  if (removed.code !== 0) refuse('partial-cleanup', `worktree removal failed: ${wt}`);
+  const checkedOut = git(ctx, ['-C', repo, 'branch', '--show-current']);
+  const cleanBase = git(ctx, ['-C', repo, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none']);
+  if (checkedOut.code === 0 && checkedOut.out.trim() === base && cleanBase.code === 0 && cleanBase.out === '') {
+    const updated = git(ctx, ['-C', repo, 'merge', '--ff-only', '--no-overwrite-ignore', `refs/remotes/origin/${base}`]);
+    if (updated.code !== 0) warn('the primary checkout could not be fast-forwarded');
+  } else {
+    warn('the primary checkout was not updated: it is not clean and on the base branch');
+  }
+  const deleted = git(ctx, ['-C', repo, 'branch', '-d', '--', branch]);
+  const partial = deleted.code !== 0;
+  appendEvent(ctx, { event: 'cleaned', name: target.name, ref: target.ref ?? undefined, sessionId: target.sessionId ?? undefined,
+    worktree: wt, ...(partial ? {} : { branch }), partial });
+  if (partial) refuse('partial-cleanup', `removed worktree ${wt}; local branch ${branch} could not be deleted`);
+  out(display`closed ${targets.map(({ name }) => name).join(', ')} !${change} worktree=removed branch=deleted\n`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
 // The command line
 
 const COMMON = { dir: { type: 'string' }, harness: { type: 'string' }, config: { type: 'string' } };
@@ -1630,6 +2152,11 @@ const COMMANDS = {
   },
   orchestrator: { options: { ...COMMON, set: { type: 'boolean' }, name: { type: 'string' }, json: { type: 'boolean' } }, run: cmdOrchestrator },
   verdict: { options: { ...COMMON, name: { type: 'string' }, closable: { type: 'boolean' }, remaining: { type: 'boolean' } }, run: cmdVerdict },
+  report: { options: { ...COMMON, file: { type: 'string' }, json: { type: 'boolean' }, name: { type: 'string' }, from: { type: 'string' } }, run: cmdReport },
+  reply: { options: { ...COMMON, name: { type: 'string' }, file: { type: 'string' }, json: { type: 'boolean' } }, run: cmdReply },
+  write: { options: { ...COMMON, name: { type: 'string' }, file: { type: 'string' }, wait: { type: 'boolean' }, json: { type: 'boolean' } }, run: cmdWrite },
+  deliver: { options: { ...COMMON, id: { type: 'string' }, json: { type: 'boolean' } }, run: cmdDeliver },
+  questions: { options: { ...COMMON, all: { type: 'boolean' }, json: { type: 'boolean' } }, run: cmdQuestions },
   status: { options: { ...COMMON, json: { type: 'boolean' } }, run: cmdStatus },
   open: { options: { ...COMMON, name: { type: 'string' }, launcher: { type: 'string' }, json: { type: 'boolean' } }, run: cmdOpen },
   view: { options: { ...COMMON, name: { type: 'string' }, lines: { type: 'string' } }, run: cmdView },
@@ -1650,6 +2177,7 @@ const COMMANDS = {
     run: cmdCleanClose,
   },
   list: { options: { ...COMMON, json: { type: 'boolean' } }, run: cmdList },
+  'close-after-merge': { options: { ...COMMON, change: { type: 'string' }, repo: { type: 'string' } }, run: cmdCloseAfterMerge },
 };
 
 function cmdList(ctx, values) {
@@ -1666,6 +2194,27 @@ function cmdList(ctx, values) {
 function usageError(message) {
   err(display`${message}\n` + USAGE);
   return 2;
+}
+
+/** The exit code of an error thrown by a command (a message on stderr). */
+function failure(error) {
+  if (error instanceof Usage || (error && typeof error === 'object' && String(error['code']).startsWith('ERR_PARSE_ARGS'))) {
+    return usageError(error['message']);
+  }
+  if (error instanceof Refusal || typeof error?.refusal === 'string') {
+    err(display`Refused (${error.refusal}): ${error['message']}\n`);
+    return 1;
+  }
+  if (error instanceof ThreadRefusal) {
+    err(display`Refused (${error.code}): ${error['message']}\n`);
+    return 1;
+  }
+  if (error instanceof ConfigRefusal) {
+    err(`${error.message}\n`);
+    return 1;
+  }
+  err(display`Failed: ${error?.['message'] ?? error}\n`);
+  return 1;
 }
 
 /** The command line; returns the exit code. */
@@ -1687,19 +2236,7 @@ export async function run(argv) {
     ctx.harnessId = values.harness ?? DEFAULT_HARNESS;
     return await spec['run'](ctx, values, positionals);
   } catch (error) {
-    if (error instanceof Usage || (error && typeof error === 'object' && String(error['code']).startsWith('ERR_PARSE_ARGS'))) {
-      return usageError(error['message']);
-    }
-    if (error instanceof Refusal || typeof error?.refusal === 'string') {
-      err(display`Refused (${error.refusal}): ${error['message']}\n`);
-      return 1;
-    }
-    if (error instanceof ConfigRefusal) {
-      err(`${error.message}\n`);
-      return 1;
-    }
-    err(display`Failed: ${error?.['message'] ?? error}\n`);
-    return 1;
+    return failure(error);
   }
 }
 

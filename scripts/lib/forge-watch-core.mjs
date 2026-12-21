@@ -26,9 +26,10 @@ export const UNTIL = Object.freeze(['merged']);
 /** The forges that are asked. */
 export const FORGES = Object.freeze(['gh', 'glab']);
 /** What the daemon writes to the journal. */
-export const VERDICTS = Object.freeze(['merged', 'failed', 'closed', 'not-found', 'expired']);
+const APPROVAL_FAILURES = ['head-changed', 'arming-failed', 'merge-failed', 'no-pipeline', 'arming-disabled'];
+export const VERDICTS = Object.freeze(['merged', 'failed', 'closed', 'not-found', 'expired', ...APPROVAL_FAILURES, 'conflict']);
 /** Why a `failed` verdict was given. */
-export const CAUSES = Object.freeze(['job-failed', 'canceled', 'skipped', 'manual']);
+export const CAUSES = Object.freeze(['job-failed', 'canceled', 'skipped', 'manual', ...APPROVAL_FAILURES, 'conflict', 'rebase-required']);
 /** Why a client sees a silent watcher (never written to the journal). */
 export const SILENT_CAUSES = Object.freeze(['absent', 'stale', 'auth']);
 /** The states of the daemon, written to the heartbeat. */
@@ -240,7 +241,21 @@ export function readSubscriptionLine(line) {
   if (evt !== 'subscribe') return reject(file, `evt ${shownValue(evt)} is not in the table`);
   const problem = targetProblem(entry);
   if (problem !== null) return reject(file, problem);
-  return { value: { v: SCHEMA, evt: 'subscribe', ts, id, ...targetOf(entry) }, warnings: [] };
+  const { action, sha, approvedBy } = entry;
+  if (action !== undefined && action !== 'arm') return reject(file, 'action is not in the table');
+  if (action === 'arm' && (!isSha(sha) || (approvedBy !== null && (!isStr(approvedBy) || !approvedBy.trim() || CONTROL_RE.test(approvedBy))))) {
+    return reject(file, 'approval sha or caller is not valid');
+  }
+  const approval = action === 'arm' ? { action, sha, approvedBy } : {};
+  return { value: { v: SCHEMA, evt: 'subscribe', ts, id, ...targetOf(entry), ...approval }, warnings: [] };
+}
+
+/** An identified launch may only approve if it belongs to the orchestrator's lineage. */
+export function approvalBySession(entries, caller) {
+  if (caller === null) return false;
+  const launch = entries.findLast((entry) => entry.event === 'launched' && entry.sessionId === caller);
+  return launch !== undefined && !entries.some((entry) => entry.event === 'orchestrator'
+    && (entry.sessionId === caller || (launch.name && entry.name === launch.name)));
 }
 
 /** A line of `journal.jsonl` -> `{ value, warnings }` (`value` is `null` when blank or dropped). Never throws. */
@@ -249,13 +264,14 @@ export function readJournalLine(line) {
   const parsed = parseObject(line, file);
   if (parsed.drop) return parsed.drop;
   const entry = parsed.object;
-  const { v, ts, id, verdict } = entry;
+  const { v, ts, id, verdict, action } = entry;
   if (v !== SCHEMA) return reject(file, `version ${shownValue(v)} is not in the table`);
   if (!isIso(ts)) return reject(file, 'ts is not an ISO UTC time');
   if (!isStr(id) || !ID_RE.test(id)) return reject(file, 'id is not valid');
   const problem = targetProblem(entry);
   if (problem !== null) return reject(file, problem);
   if (!VERDICTS.includes(verdict)) return reject(file, `verdict ${shownValue(verdict)} is not in the table`);
+  if (action !== undefined && action !== 'arm') return reject(file, 'action is not in the table');
   const cause = entry['cause'] ?? null;
   if (cause !== null && !CAUSES.includes(cause)) return reject(file, `cause ${shownValue(cause)} is not in the table`);
   const sha = entry['sha'] ?? null;
@@ -264,7 +280,103 @@ export function readJournalLine(line) {
   if (url !== null && (!isStr(url) || url === '')) return reject(file, 'url is not valid');
   const job = entry['job'] ?? null;
   if (job !== null && (!isStr(job) || job === '')) return reject(file, 'job is not valid');
-  return { value: { v: SCHEMA, ts, id, ...targetOf(entry), verdict, cause, sha, url, job }, warnings: [] };
+  const approval = action === 'arm' ? { action } : {};
+  return { value: { v: SCHEMA, ts, id, ...targetOf(entry), ...approval, verdict, cause, sha, url, job }, warnings: [] };
+}
+
+const ACTION_RESULTS = new Map([
+  ['arm', ['attempted', 'ok', 'unconfirmed', 'refused', 'draft', 'conflict']],
+  ['merge', ['attempted', 'ok', 'unconfirmed', 'refused', 'draft', 'conflict']],
+  ['no-pipeline', ['absent']],
+  ['pipeline-seen', ['seen']],
+]);
+
+export function readActionLine(line) {
+  const file = 'actions.jsonl';
+  const parsed = parseObject(line, file);
+  if (parsed.drop) return parsed.drop;
+  const { v, ts, id, gesture, result, sha, http = null } = parsed.object;
+  if (v !== SCHEMA || !isIso(ts) || !isStr(id) || !ID_RE.test(id) || !isSha(sha)) return reject(file, 'invalid version, timestamp, id or sha');
+  if (!ACTION_RESULTS.get(gesture)?.includes(result)) return reject(file, 'gesture or result is not in the table');
+  if (http !== null && (!Number.isInteger(http) || http < 100 || http > 599)) return reject(file, 'invalid http status');
+  return { value: { v, ts, id, gesture, result, sha, http }, warnings: [] };
+}
+
+/** The kinds of the events that the watcher writes (and reads back). */
+export const EVENT_KINDS = new Set([
+  'ci.waiting', 'ci.running', 'ci.failed', 'ci.canceled', 'ci.success', 'change.armed', 'change.merged', 'change.closed', 'ci.other',
+]);
+const EVENT_CANCELED = ['canceled', 'skipped', 'manual'];
+const EVENT_FIELDS = ['kind', 'sha', 'stage', 'done', 'total', 'job'];
+const count = (value) => Number.isSafeInteger(value) && value >= 0;
+const nullableText = (value) => value === null || (isStr(value) && value !== '');
+
+export function readEventLine(line) {
+  const file = 'events.jsonl';
+  const parsed = parseObject(line, file);
+  if (parsed.drop) return parsed.drop;
+  const { schema, ts, project, change, sha, kind, pipeline, stage, done, total, job, url, cause } = parsed.object;
+  if (schema !== SCHEMA) return reject(file, 'unknown schema');
+  if (!EVENT_KINDS.has(kind)) return reject(file, 'unknown kind');
+  const causes = kind === 'ci.failed' ? ['job-failed'] : kind === 'ci.canceled' ? EVENT_CANCELED : [null];
+  if (!causes.includes(cause)) return reject(file, 'cause is not in the table for this kind');
+  if (!isIso(ts) || !validateProject(project) || !validateChange(change) || (sha !== null && !isSha(sha))
+    || (pipeline !== null && !validateChange(pipeline)) || ![stage, job, url].every(nullableText)
+    || (total === null ? done !== null : !count(total) || !count(done) || done > total)) {
+    return reject(file, 'invalid event fields');
+  }
+  return { value: { schema, ts, project, change, sha, kind, pipeline, stage, done, total, job, url, cause }, warnings: [] };
+}
+
+export const terminalEvent = ({ kind }) => kind === 'change.merged' || kind === 'change.closed';
+export const sameObservation = (last, next) => last !== undefined && EVENT_FIELDS.every((field) => last[field] === next[field]);
+
+/** Project only public observation fields, stripping any credentials and URL parameters. */
+export function eventSnapshot({ ts, project, change, sha, url }) {
+  return {
+    schema: SCHEMA, ts, project, change, sha: isSha(sha) ? sha : null, kind: 'ci.waiting',
+    pipeline: null, stage: null, done: null, total: null, job: null, url: eventUrl(url), cause: null,
+  };
+}
+
+export function eventUrl(raw) {
+  if (!isStr(raw)) return null;
+  try {
+    const url = new URL(raw);
+    return ['https:', 'http:'].includes(url.protocol) ? `${url.origin}${url.pathname}` : null;
+  } catch {
+    return null;
+  }
+}
+
+export const approvalFailure = (verdict, sha, url) => ({ terminal: true, verdict, cause: verdict, sha, url });
+
+/** Histories are already scoped to this subscription and approved SHA. */
+export function approvalStep({ sha, url, pipeline, armed, actions }) {
+  let absent = 0;
+  for (const { gesture } of actions) absent = gesture === 'no-pipeline' ? absent + 1 : 0;
+  if (pipeline === null) {
+    return absent >= 2 ? approvalFailure('no-pipeline', sha, url) : { observation: 'no-pipeline' };
+  }
+  const observation = absent > 0 ? 'pipeline-seen' : null;
+  const writing = new Map([['running', 'arm'], ['success', 'merge']]);
+  const gesture = writing.get(pipeline.status);
+  if (!gesture || (gesture === 'arm' && armed)) return { observation };
+  let failures = 0;
+  let pending = false;
+  for (const action of actions) {
+    if (action.gesture !== gesture) continue;
+    if (action.result === 'attempted') {
+      if (pending) failures++;
+      pending = true;
+    } else {
+      if ((pending && action.result !== 'ok') || action.result === 'draft' || action.result === 'conflict') failures++;
+      pending = false;
+    }
+  }
+  if (pending) failures++;
+  if (failures >= 2) return approvalFailure(gesture === 'arm' ? 'arming-failed' : 'merge-failed', sha, url);
+  return { gesture, observation };
 }
 
 /** A JSON-lines text read with `reader` (`readSubscriptionLine` or `readJournalLine`) -> `{ values, warnings }`. */
@@ -315,12 +427,13 @@ export function readHeartbeat(text) {
     return bad('not JSON');
   }
   if (!isObj(parsed)) return bad('not an object');
-  const { v, ts, next, state, pid } = parsed;
+  const { v, ts, next, state, pid, startedAt, codeRoot } = parsed;
   if (v !== SCHEMA) return bad(`version ${shownValue(v)} is not in the table`);
   if (!isIso(ts) || !isIso(next)) return bad('ts and next must be ISO UTC times');
   if (!HEARTBEAT_STATES.includes(state)) return bad(`state ${shownValue(state)} is not in the table`);
   if (!Number.isSafeInteger(pid) || pid < 1) return bad('pid is not valid');
-  return { present: true, value: { v: SCHEMA, ts, next, state, pid }, warnings: [] };
+  const identity = isIso(startedAt) && isStr(codeRoot) && codeRoot ? { startedAt, codeRoot } : {};
+  return { present: true, value: { v: SCHEMA, ts, next, state, pid, ...identity }, warnings: [] };
 }
 
 /**

@@ -11,6 +11,7 @@
 import path from 'node:path';
 import { sessionsSchema } from './config-core.mjs';
 
+
 const posix = path.posix;
 
 // ---------------------------------------------------------------------------------------------
@@ -98,8 +99,10 @@ function firstLine(text) {
  * `fields` ({ event, name, ... }) -> { line, warnings }. Closed schema: only the fields of the contract are
  * copied, with no control character (one line is one event). `event` and `verdict` outside their table drop
  * the line; `state` outside its table becomes `unknown`; every warning is a whole "warning: ..." line.
- * `reasons` only on `close-refused`, `verdict` only on `verdict`, `to` and `summary` only on `report`, `branch`,
- * `cost` and `partial` only on `cleaned` (a `cost` or a `partial` of another shape is dropped with a warning).
+ * `reasons` only on `close-refused`, `verdict` only on `verdict`, `to`, `summary` and `detail` (an absolute path) only on `report`, `branch`,
+ * `cost` and `partial` only on `cleaned` (a `cost` or a `partial` of another shape is dropped with a warning). The additive fields of
+ * `launched` are `sessionNumber` (an integer of 1 or more), `harness` (an adapter id: `claude-code` or `opencode`) and `launcherSessionId`: a value
+ * outside its table is dropped with a warning, never cast.
  */
 export function journalEvent(fields, { now = new Date() } = {}) {
   const warnings = [];
@@ -139,6 +142,15 @@ export function journalEvent(fields, { now = new Date() } = {}) {
       line['state'] = 'unknown';
     }
   }
+  if (event === 'launched') {
+    const launcher = input['launcherSessionId'];
+    if (isStr(launcher) && clean(launcher) !== '') line['launcherSessionId'] = clean(launcher);
+    const number = input['sessionNumber'];
+    if (number !== undefined && number !== null) {
+      if (isPosInt(number)) line['sessionNumber'] = number;
+      else warnings.push(`warning: journal: sessionNumber ${JSON.stringify(number)} is not an integer of 1 or more, dropped`);
+    }
+  }
   if (event === 'close-refused') {
     const valid = [];
     for (const reason of Array.isArray(input['reasons']) ? input['reasons'] : []) {
@@ -159,6 +171,8 @@ export function journalEvent(fields, { now = new Date() } = {}) {
     const destination = input['to'];
     if (isStr(destination) && clean(destination) !== '') line['to'] = clean(destination);
     if (isStr(input['summary'])) line['summary'] = firstLine(input['summary']);
+    const detail = input['detail'];
+    if (isStr(detail) && isAbsolutePath(detail) && !CONTROL_RE.test(detail)) line['detail'] = detail;
   }
   if (event === 'cleaned') {
     const branch = input['branch'];
@@ -347,7 +361,8 @@ export function snapshot(entries, hookEntries, liveSessions, { now = new Date() 
 
 /**
  * The state transitions to record (`state` lines are appended on a change only): for each managed session of
- * the snapshot, its current state when it differs from the last recorded one. `closed` is recorded by the
+ * the snapshot, its current state when it differs from the last recorded one, or when the session was launched without a
+ * session id and the harness now lists one. `closed` is recorded by the
  * `closed` event; a state outside the table is never recorded.
  */
 export function stateChanges(entries, snap) {
@@ -358,7 +373,10 @@ export function stateChanges(entries, snap) {
     const g = groups.find((x) => (s['sessionId'] && x.sessionId === s['sessionId']) || (x.sessionId === null && x.ref !== null && x.ref === s['ref']));
     if (!g) continue;
     const recorded = last(g.lines, (l) => isStr(l['state']))?.['state'];
-    if (s['state'] !== recorded && s['state'] !== 'closed') {
+    // A session launched before the harness listed it has no recorded id: the first line that carries it binds the session to its
+    // id (the thread finds the sender by that id), even when the state did not change.
+    const unbound = g.sessionId === null && isStr(s['sessionId']) && s['sessionId'] !== '';
+    if ((s['state'] !== recorded || unbound) && s['state'] !== 'closed') {
       changes.push({ name: s['name'], ref: s['ref'], sessionId: s['sessionId'], state: s['state'] });
     }
   }
@@ -1158,4 +1176,37 @@ export function cleanGuard(facts) {
   if (f['otherWork'] === true) found.add('other-work-not-integrated');
   else if (f['otherWork'] !== false) found.add('facts-unreadable');
   return finish();
+}
+
+// close-after-merge
+
+/** Validate the numbered change before using its source branch to resolve a session. */
+export function afterMergeChange(forge, body, base) {
+  const state = pullState(forge, body);
+  if (state === null) return { reason: 'change-unreadable' };
+  if (state !== 'merged') return { reason: 'change-not-merged' };
+  const branch = forge === 'glab' ? body.source_branch : body.head?.ref;
+  const target = forge === 'glab' ? body.target_branch : body.base?.ref;
+  if (target !== base) return { reason: 'wrong-target-branch' };
+  const sourceProject = forge === 'glab' ? body.source_project_id : body.head?.repo?.full_name;
+  const targetProject = forge === 'glab' ? body.target_project_id : body.base?.repo?.full_name;
+  const projectKnown = forge === 'glab' ? isPosInt(sourceProject) : isStr(sourceProject) && sourceProject !== '';
+  if (!projectKnown || sourceProject !== targetProject) return { reason: 'different-source-project' };
+  if (!isStr(branch) || !branch || branch.startsWith('-')) return { reason: 'change-unreadable' };
+  const change = judgeChanges(forge, [body], { branch, base });
+  return change.readable && validMerge(change.merged) ? { branch, change } : { reason: 'change-unreadable' };
+}
+
+/**
+ * Inspect NUL-delimited Git porcelain status with ignored entries. The trailing slash from Git is
+ * required: the exception is for reconstructible directories, not files that happen to have these names.
+ */
+export function afterMergeDirtyPath(status) {
+  for (const entry of status.split('\0')) {
+    if (!entry) continue;
+    const path = entry.slice(3);
+    if (entry.startsWith('!! ') && (path === 'tmp/' || /(?:^|\/)(?:node_modules|target|dist|\.turbo)\/$/.test(path))) continue;
+    return path || '(unknown path)';
+  }
+  return null;
 }

@@ -121,6 +121,7 @@ for (const [label, content] of [
     const result = f.run();
     assert.equal(result.status, 1, result.stdout);
     assert.ok(result.stderr.includes(`config-refused: ${f.config}: promptSuffixFile:`), result.stderr);
+    assert.doesNotMatch(result.stderr, /Failed:|Refused \(/, "a config refusal has its own line, not the generic one");
   });
 }
 

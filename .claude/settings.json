@@ -57,6 +57,15 @@
         ]
       },
       {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/question-asked.mjs\""
+          }
+        ]
+      },
+      {
         "matcher": "Bash|EnterWorktree",
         "hooks": [
           {
@@ -72,6 +81,15 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/artifacts-detect.mjs\""
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/question-answered.mjs\""
           }
         ]
       },

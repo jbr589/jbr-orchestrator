@@ -1,0 +1,11 @@
+id          = "question-answered"
+description = "Records, after the question tool of the harness ran, the answers that the person gave (the choices and the free text, cleaned) in the questions/answered.jsonl file of the state folder, so that a question counts as answered. A sensor that never blocks."
+event       = "post-tool"
+# The neutral selector of the question tool: it is translated at emission.
+match       = ["ask-user"]
+impl        = "impl/question-answered.mjs"
+# Nominal value of the closed vocabulary. This hook NEVER uses exit code 2: it always exits 0 and prints nothing.
+contract    = "block-on-exit-2"
+# Claude Code only, the same reason as question-asked: the body reads `tool_input.questions` and `tool_response.answers`,
+# the payload shape of that harness.
+targets     = ["claude-code"]

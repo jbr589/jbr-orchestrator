@@ -70,6 +70,24 @@ export function isSafeExecutable(stat, uid) {
   return stat?.isFile() === true && stat.uid === uid && (stat.mode & 0o111) !== 0 && (stat.mode & 0o022) === 0;
 }
 
+const hostName = (host) => host.length <= 253 && host.split('.').every(
+  (label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label),
+);
+
+function branchName(name) {
+  if (!name || name === '@' || name.startsWith('-') || name.endsWith('.') || name.includes('..') || name.includes('@{')) return false;
+  if (/[\x00-\x20\x7f~^:?*[\]\\]/.test(name)) return false;
+  return name.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+export const FORGE_CONFIG_SCHEMA = {
+  arming: { type: 'object', fields: { hosts: { type: 'array', items: { type: 'string', valid: hostName } } } },
+};
+
+export const REPOSITORY_CONFIG_SCHEMA = {
+  baseBranch: { type: 'string', valid: branchName },
+};
+
 const object = (fields) => ({ type: 'object', fields });
 const text = (valid) => ({ type: 'string', valid });
 const list = (items) => ({ type: 'array', items });

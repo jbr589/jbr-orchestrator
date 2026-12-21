@@ -1,4 +1,4 @@
-// Hook "plan-gate" (event: pre-tool, tools Write, Edit, MultiEdit and NotebookEdit).
+// Hook "plan-gate" (event: pre-tool, tools Write and Edit).
 //
 // Blocks writing a plan file (`docs/plans/plan-*.md`) unless /plan-action or /plan-run, or a
 // command that runs an epic, was invoked in the last 30 minutes: that is what forces plan
