@@ -75,23 +75,28 @@ const CONTROL = /[\u0000-\u001f\u007f]/;
 
 // ---------------------------------------------------------------------------------------------
 describe('closed vocabularies', () => {
-  it('has the eight events, the eight states, the two verdicts and the twenty-four reasons of the contract', () => {
-    // R2: the journal also records the tmux `window` event; the eight original events keep their order, the place of `window` is free.
+  it('has the eight events, the eight states, the three verdicts and the twenty-seven reasons of the contract', () => {
+    // R2: the journal also records the tmux `window` event; R5 adds `assigned`, `proposal-withdrawn` and `close-forced`. The eight original
+    // events keep their order, the place of the others is free.
+    const later = ['window', 'assigned', 'proposal-withdrawn', 'close-forced'];
     assert.deepEqual(
-      [...core.EVENTS].filter((event) => event !== 'window'),
+      [...core.EVENTS].filter((event) => !later.includes(event)),
       ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned'],
     );
-    assert.ok(core.EVENTS.includes('window'), 'the journal vocabulary has the window event');
+    for (const event of later) assert.ok(core.EVENTS.includes(event), `the journal vocabulary has the ${event} event`);
     assert.deepEqual(
       [...core.STATES],
       ['working', 'blocked', 'idle', 'stopped', 'done', 'failed', 'closed', 'unknown'],
     );
-    assert.deepEqual([...core.VERDICTS], ['closable', 'remaining']);
+    // R5 adds the public verdict `pushed` (the work is pushed and a merge is pending).
+    assert.deepEqual([...core.VERDICTS], ['closable', 'remaining', 'pushed']);
     assert.deepEqual([...core.REASONS], [
       'not-registered', 'session-active', 'state-unreadable', 'plan-not-done', 'change-open', 'worktree-dirty',
       'unpushed-commits', 'unknown-branch', 'verdict-missing', 'verdict-remaining', 'verdict-stale', 'facts-unreadable',
       'session-not-found', 'session-ambiguous', 'self', 'not-linked-worktree', 'worktree-shared', 'protected-branch',
       'change-not-merged', 'not-integrated', 'other-work-not-integrated', 'cost-unreadable', 'stop-failed', 'partial-cleanup',
+      // R5: the reasons of the options of `close` (`--force`, `--relieved-by`).
+      'attribution-doubtful', 'successor-not-found', 'plan-different',
     ]);
   });
 });
@@ -170,12 +175,13 @@ describe('journalEvent(fields, { now }) -> { line, warnings }', () => {
     }
   });
 
-  it('accepts the twenty-four reasons and drops the others with a warning each', () => {
+  it('accepts the twenty-seven reasons and drops the others with a warning each', () => {
     const all = [
       'not-registered', 'session-active', 'state-unreadable', 'plan-not-done', 'change-open', 'worktree-dirty',
       'unpushed-commits', 'unknown-branch', 'verdict-missing', 'verdict-remaining', 'verdict-stale', 'facts-unreadable',
       'session-not-found', 'session-ambiguous', 'self', 'not-linked-worktree', 'worktree-shared', 'protected-branch',
       'change-not-merged', 'not-integrated', 'other-work-not-integrated', 'cost-unreadable', 'stop-failed', 'partial-cleanup',
+      'attribution-doubtful', 'successor-not-found', 'plan-different',
     ];
     const r = ev({ event: 'close-refused', name: 'N', reasons: [...all, 'open-change', 'whatever', 7] });
     assert.deepEqual(r.line['reasons'], all);

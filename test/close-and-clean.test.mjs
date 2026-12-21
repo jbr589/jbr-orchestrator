@@ -123,18 +123,22 @@ const MERGE_SHA = 'f0e1d2c3b4a5968778695a4b3c2d1e0f11223344';
 
 describe('core: the tables', () => {
   it('has the eight events of the journal, `cleaned` last of them', () => {
-    // R2: the journal also records the tmux `window` event; the place of `window` among them is free.
-    assert.deepEqual([...core.EVENTS].filter((event) => event !== 'window'), ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned']);
-    assert.ok(core.EVENTS.includes('window'), 'the journal vocabulary has the window event');
+    // R2: the journal also records the tmux `window` event; R5 adds `assigned`, `proposal-withdrawn` and `close-forced`; the place of those
+    // four among the eight is free.
+    const later = ['window', 'assigned', 'proposal-withdrawn', 'close-forced'];
+    assert.deepEqual([...core.EVENTS].filter((event) => !later.includes(event)), ['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned']);
+    for (const event of later) assert.ok(core.EVENTS.includes(event), `the journal vocabulary has the ${event} event`);
   });
 
   it('has the reasons of close-and-clean after the twelve of close, in the order of the plan', () => {
-    assert.deepEqual([...core.REASONS].slice(12), [
+    // R5 appends the three reasons of the options of `close` after the twenty-four of the contract.
+    assert.deepEqual([...core.REASONS].slice(12, 24), [
       'session-not-found', 'session-ambiguous', 'self', 'not-linked-worktree', 'worktree-shared', 'protected-branch',
       'change-not-merged', 'not-integrated', 'other-work-not-integrated', 'cost-unreadable', 'stop-failed', 'partial-cleanup',
     ]);
-    assert.equal(core.REASONS.length, 24);
-    assert.equal(new Set(core.REASONS).size, 24, 'no reason twice');
+    assert.deepEqual([...core.REASONS].slice(24), ['attribution-doubtful', 'successor-not-found', 'plan-different']);
+    assert.equal(core.REASONS.length, 27);
+    assert.equal(new Set(core.REASONS).size, 27, 'no reason twice');
   });
 
   it('waits at most 15 seconds for a stopped session to leave the harness', () => {
@@ -377,7 +381,8 @@ describe('core: the journal knows the `cleaned` event', () => {
   it('keeps `branch`, `cost` and `partial` on a cleaned line only', () => {
     for (const event of ['launched', 'state', 'closed', 'report', 'orchestrator']) {
       const { line } = ev({ event, name: 'N', branch: 'feat/t', cost: COST, partial: true, worktree: '/w' });
-      for (const key of ['branch', 'cost', 'partial']) assert.equal(key in line, false, `${event}: ${key}`);
+      // R5: a `closed` line also records the branch that its stop left in place (`closed` of the stop options of `close`).
+      for (const key of ['branch', 'cost', 'partial']) assert.equal(key in line, event === 'closed' && key === 'branch', `${event}: ${key}`);
       assert.equal(line['worktree'], '/w', `${event}: the worktree stays what it was`);
     }
   });

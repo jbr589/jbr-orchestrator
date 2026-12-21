@@ -1,7 +1,7 @@
 # jbr-orchestrator
 
 A multi-agent orchestration setup, written once in `setup/` and compiled by
-[`@jbr589/magcc`](https://www.npmjs.com/package/@jbr589/magcc) 0.2.0 for Claude Code, opencode and
+[`@jbr589/magcc`](https://www.npmjs.com/package/@jbr589/magcc) 0.4.1 for Claude Code, opencode and
 pi.
 
 Everything in this repository is in English. This is a mirror repository: contributions are
@@ -31,16 +31,16 @@ harness exposes. The opencode output is compiled on `github-copilot` ids and the
 | Agents (7) | `architect`, `planner` (tier deep); `engineer`, `reviewer`, `test` (tier standard); `scout`, `editor` (tier fast) |
 | Commands (10) | `/plan-action` (write a two-file plan), `/plan-run` (execute a plan level by level), `/epic-run` (execute an epic: one `/plan-run` per plan, in dependency order), `/idea` (capture a raw idea), `/ask-can-close` (can this session be closed without losing anything?), `/pipeline-run` (run a compiled pipeline step by step), `/sessions` (launch, follow and close plan sessions from an orchestrator session), `/handover` (hand the orchestrator role over to the next session), `/overview` (show the state of the orchestrator on one page: its context size, its sessions, worktrees, plans and sessions to close), `/manager` (what needs attention across the repositories of a configured scope: worktrees, branches, open changes, live sessions; read only, it proposes and acts after your agreement) |
 | Guardrails (5) | explicit delegation cap, explicit git target, Node hook bodies, zero drift, sub-agent budget |
-| Hooks (9) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard`; the session registry hooks `session-start`, `session-end`, `artifacts-detect` (see Session registry); `report-detect`, which records the reports a launched session sends to the orchestrator (see Running an orchestrator session) |
+| Hooks (13) | `agent-budget-guard`, the `plan-gate` chain (`plan-gate`, `plan-prompt-detect`, `plan-skill-detect`), `workspace-guard`; the session registry hooks `session-start`, `session-end`, `artifacts-detect` (see Session registry); `report-detect`, which records the reports a launched session sends to the orchestrator (see Running an orchestrator session); `question-asked` and `question-answered`, which record the questions a session asks its human; `tab-state-working` and `tab-state-done`, which mark the tmux window of a session as working or done |
 | Pipeline (1) | `plan-pipeline` (`setup/pipeline/plan-pipeline.toml`): capture an idea, triage it, write a plan if it is ripe (see Pipelines) |
-| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry and drives orchestrated sessions (`launch`, `status`, `orchestrator`, `verdict`, `close`, `close-and-clean`), with its pure core and harness adapter under `scripts/lib/` (see Session registry and Running an orchestrator session); `scripts/forge-watch.mjs`: the forge watcher; `scripts/monitor.mjs`: the monitor that wakes the orchestrator; `scripts/overview.mjs`: the one-page state behind `/overview`; `scripts/manager.mjs`: the read-only fleet manager behind `/manager` (see Fleet manager); `scripts/task-cost.mjs`: what one session cost, with its price table `scripts/task-cost-prices.json` (these four are described in Economical orchestrator). No dependency. |
-| Docs | `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic; `docs/session-registry.md`: the format of the session registry; `docs/workspace-guard.md`: the rules, configuration and limits of the workspace guard; `docs/manager.md`: the configuration, report and findings of the fleet manager |
+| Scripts | `scripts/plan-graph.mjs`: validates a plan's phase graph and prints it by level; `scripts/epic-graph.mjs`: validates an epic's plan graph, its summary table and the plan-to-epic links; `scripts/token-usage.mjs`: measures the context size of sub-agent calls (see Measuring the sub-agent budget); `scripts/sessions.mjs`: lists the session registry and drives orchestrated sessions (`launch`, `propose`, `withdraw`, `status`, `orchestrator`, `verdict`, `assign`, `report`, `reply`, `write`, `deliver`, `questions`, `open`, `view`, `resume`, `attach`, `close`, `close-batch`, `forced-closures`, `fix`, `close-and-clean`, `close-after-merge`), with its pure core and harness adapter under `scripts/lib/` (see Session registry and Running an orchestrator session); `scripts/thread.mjs`: the command line of the thread the sessions write to and read from; `scripts/forge-watch.mjs`: the forge watcher; `scripts/monitor.mjs`: the monitor that wakes the orchestrator; `scripts/overview.mjs`: the one-page state behind `/overview`; `scripts/manager.mjs`: the read-only fleet manager behind `/manager` (see Fleet manager); `scripts/task-cost.mjs`: what one session cost, with its price table `scripts/task-cost-prices.json` (these four are described in Economical orchestrator). No dependency. |
+| Docs | `docs/getting-started.md`: from a clean workstation to a first orchestrated session; `docs/plan-format.md`: the format of a plan; `docs/epic-format.md`: the format of an epic; `docs/session-registry.md`: the format of the session registry; `docs/configuration.md`: the keys of `sessions.json`; `docs/thread.md`: the format of the thread; `docs/workspace-guard.md`: the rules, configuration and limits of the workspace guard; `docs/manager.md`: the configuration, report and findings of the fleet manager |
 | Model policy | `setup/model-policy.toml`: the only file that names real models |
 
 ## Requirements
 
-Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.2.0); nothing else
-is installed. jbr-orchestrator 0.5.0 compiles with `@jbr589/magcc` 0.2.0.
+Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.4.1); nothing else
+is installed. jbr-orchestrator 0.10.0 compiles with `@jbr589/magcc` 0.4.1.
 
 To actually use the compiled outputs you also need accounts for the providers they are wired to:
 opencode is compiled against the `github-copilot` provider (the ids of `[tiers.github-copilot]`
@@ -68,6 +68,9 @@ run code. Then open the project in one of the three harnesses and start with a c
 `/plan-action add rate limiting to the export endpoint`, followed by `/plan-run` on the plan it
 wrote.
 
+To set up a new workstation end to end (configuration, forge client, forge watcher, a first orchestrated
+session), follow [docs/getting-started.md](docs/getting-started.md).
+
 ## Layout
 
 ```text
@@ -82,19 +85,25 @@ scripts/plan-graph.mjs plan graph validator
 scripts/epic-graph.mjs epic graph and summary table validator
 scripts/token-usage.mjs sub-agent context measure
 scripts/sessions.mjs   session registry reader and orchestrated sessions tool
-scripts/forge-watch.mjs forge watcher (serve, subscribe, wait, list, remove)
+scripts/thread.mjs     command line of the thread (whoami, say, signal, read, wait)
+scripts/forge-watch.mjs forge watcher (serve, subscribe, approve, arm, wait, list, remove, unit)
 scripts/monitor.mjs    background monitor that wakes the orchestrator
 scripts/overview.mjs   one-page state of the orchestrator (/overview)
 scripts/manager.mjs    read-only fleet manager (/manager); its cores are manager-core.mjs and
                        manager-collect.mjs under scripts/lib/
 scripts/task-cost.mjs  cost of one session; scripts/task-cost-prices.json is its price table
 scripts/lib/           the cores of these tools (sessions, forge watcher, monitor, overview, task
-                       cost), the state folder (state-dir.mjs), forge adapters (forge/) and harness
-                       adapters (harness/, with the shared transcript reader)
+                       cost, thread, configuration), the state folder (state-dir.mjs), forge adapters
+                       (forge/), harness adapters (harness/, with the shared transcript reader), the
+                       tmux runner (runner/) and the terminal opener (terminal/)
+docs/getting-started.md
+                       from a clean workstation to a first orchestrated session
 docs/plan-format.md    plan format
 docs/epic-format.md    epic format
 docs/session-registry.md
                        session registry format
+docs/configuration.md  keys of sessions.json
+docs/thread.md         thread format
 docs/workspace-guard.md
                        workspace guard rules, configuration and limits
 docs/manager.md        fleet manager configuration, report and findings
@@ -116,6 +125,7 @@ Taken from the `WARN` lines printed by `npm exec --no -- magcc build` on this se
 | Session registry hooks | yes | no | start and end only | `targets = ["claude-code", "pi"]` for `session-start` and `session-end`, `["claude-code"]` for `artifacts-detect`: pi entries have no artifacts, opencode writes no entry (it has no end-of-session event). No WARN: the losses come from the descriptors. On pi the hook bodies are proved by the tests only; the emitted pi extensions are not exercised. |
 | Report events (`report-detect`) | yes | no | no | `targets = ["claude-code"]`: the hook recognises a message to another session by the shape of the tool input, which is specific to that target. No WARN: the loss comes from the descriptor. |
 | Question records (`question-asked`, `question-answered`) | yes | no | no | `targets = ["claude-code"]` in both descriptors: the hooks read the payload of the question tool of that harness (`tool_input.questions`, `tool_response.answers`), a shape no other target shares. On opencode and pi no question is recorded, so `sessions.mjs questions` and the `QUESTION` lines of the monitor stay empty for their sessions. No WARN: the loss comes from the descriptors. |
+| Tmux window markers (`tab-state-working`, `tab-state-done`) | yes | no | no | `targets = ["claude-code"]` in both descriptors: only that target has a verified prompt-submit hook that runs in the environment of the pane that submits it. On opencode and pi no window is marked. No WARN: the loss comes from the descriptors. |
 | Reduced `plan-gate` coverage (`write` and `edit` only) | partial | no | no | Since magcc 0.4 a hook matcher can no longer name `MultiEdit` or `NotebookEdit`, so the gate covers the `write` and `edit` capabilities only; a `MultiEdit` or `NotebookEdit` call on `docs/plans/plan-*.md` is not blocked. No WARN: the loss comes from the compiler's matcher vocabulary. |
 | Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
 | Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
@@ -248,10 +258,11 @@ One session can drive others: it launches a plan session in the background, foll
 its reports and closes it once nothing would be lost. The tool is `scripts/sessions.mjs`; its
 journal and its closing guard are described in `docs/session-registry.md`.
 
-**Requirements.** Claude Code for `launch` and `close` (the only harness adapter; opencode and pi
-are not supported yet, an adapter may come later). `list`, `status` and `verdict` work whatever the
-harness. The repository of the launched session must carry the commands of jbr-orchestrator,
-`/ask-can-close` included: they are emitted by `npm exec --no -- magcc build`. The plan the session works on
+**Requirements.** A harness adapter for `launch`: Claude Code or OpenCode (pi has none yet), and
+Claude Code for `close` and `close-and-clean` (see the table below). `list`, `status` and `verdict` work
+whatever the harness. The repository of the launched session must carry the commands of jbr-orchestrator,
+`/ask-can-close` included: they are emitted by `npm exec --no -- magcc build` (for a repository that is not
+the tool's, `launch --confirm` provisions them, see below). The plan the session works on
 must be a `.agent.md` file inside its worktree.
 
 **A repository that is not the tool's.** `launch --confirm` copies the commands, agents and hooks of the
@@ -334,8 +345,9 @@ stderr. `close` and `close-and-clean` read the base branch from `.orchestrator/r
 
 | Piece | Claude Code | opencode | pi |
 |---|---|---|---|
-| `launch` | background or tmux | background or tmux (tested OpenCode version: `2.5.1`; requires a model policy entry) | no adapter |
+| `launch` | background or tmux | background or tmux (tested OpenCode version: `2.5.1`; requires an `openai` model policy entry, see [docs/getting-started.md](docs/getting-started.md)) | no adapter |
 | `close`, `close-and-clean` | `close` in background or tmux; `close-and-clean` for background sessions | no | no |
+| `propose`, `withdraw`, `assign`, `close --work-pushed`, `close --relieved-by`, `close --force`, `close-batch`, `forced-closures`, `fix` | yes | no (they stop and start Claude sessions) | no |
 | tmux `open`, `view`, `resume`, `attach` | yes, with a configured server and session | yes, with the same configuration; interactive launch and resume use `testedVersions` | no adapter for resume |
 | `orchestrator --set` | yes | registered sessions only | no |
 | `list`, `verdict`, `orchestrator` (read) | yes | yes (no registry entries) | yes (entries without artifacts) |
@@ -385,6 +397,14 @@ waited for is waited for by a small program that reads, and the orchestrator hea
   no cursor it replays the last 24 hours. `node scripts/sessions.mjs questions [--all] [--json]` lists the
   pending questions at any time and writes nothing.
   For an approval that merged, `monitor` prints `MERGED <project> !<change> <sha8>` in place of `WATCHER`.
+  When a session reports to the orchestrator, `REPORT <name> verdict=<verdict>[ change=…][ sha=…][ integration=<old8>..<merge8>][ detail=…]` follows, with the
+  `diff --stat` of the reported range read with git (at most 40 files, then `… and <n> more file(s)` and the totals; `diff --stat: unavailable`
+  when the range cannot be read). When the newest verdict of a session the orchestrator launched is `pushed`, the monitor runs
+  `sessions.mjs close <name> --session-id <id> --work-pushed --json`: it stops the session and deletes nothing, once per verdict (the attempt is
+  reserved by creating a folder under `monitor/closures/`, so two monitors never close twice). A refusal for transient reasons only (the session is still
+  finishing its turn) is tried again every 30 seconds for 10 minutes without a line; a durable refusal, or the end of that time, prints one
+  `CLOSE-REFUSED <name> — <reasons>` line. A session that worked again since the verdict is not closed.
+  Only a `pushed` verdict closes: a report never does. `MAGCC_MONITOR_TEST_CLOSE` replaces `sessions.mjs` in tests only.
   See the [monitor contract](docs/session-registry.md#monitor).
 - **`/overview`** prints the state on one page: the address, the size of the context with the mark
   `handover due` above the threshold (`200000` tokens by default), the sessions, the worktrees, the

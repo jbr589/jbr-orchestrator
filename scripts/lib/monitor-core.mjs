@@ -10,14 +10,15 @@
 // Closed vocabularies: a value outside a table is never cast in silence. It is dropped (or replaced by a documented
 // default) and a whole `warning: ...` line is given back for the caller to print.
 
-import { parseArgs } from 'node:util';
+import { parseArgs, stripVTControlCharacters } from 'node:util';
 
 import { oneLine, readJournalLine, verdictDetail } from './forge-watch-core.mjs';
 import { deliveryRecipients } from './message-core.mjs';
 import { formatK } from './overview-core.mjs';
 import { questionKey, questionList } from './questions-core.mjs';
+import { VERDICTS as REPORT_VERDICTS } from './report-core.mjs';
 import { orchestratorAddress } from './sessions-core.mjs';
-import { addressNames } from './thread-identity.mjs';
+import { addressNames, orchestratorOf } from './thread-identity.mjs';
 
 /** Where the list of sessions comes from. */
 export const HARNESSES = Object.freeze(['claude-code', 'none']);
@@ -204,7 +205,8 @@ export function decideWatcher(line, view) {
   if (address !== null && value['subscriber'] !== address['name']) return { decision: { cause: 'WATCHER.other-subscriber', keep: false }, warnings };
   const { project, change, verdict, url } = value;
   const detail = verdictDetail(value);
-  const message = verdict === 'merged' && value.action === 'arm'
+  const merged = verdict === 'merged' && value.action === 'arm';
+  const message = merged
     ? `MERGED ${project} !${change} ${detail}`
     : `WATCHER ${project} !${change} ${verdict} ${detail} ${url ?? '-'}`;
   return {
@@ -212,6 +214,8 @@ export function decideWatcher(line, view) {
       cause: `WATCHER.${verdict}`,
       keep: true,
       group: 'WATCHER',
+      // A merge is said once for a change, however many times the journal of the watcher says it.
+      ...(merged ? { key: `g:${oneLine(project)}!${change}` } : {}),
       line: oneLine(message),
     },
     warnings,
@@ -221,9 +225,15 @@ export function decideWatcher(line, view) {
 // ---------------------------------------------------------------------------------------------
 // The batch
 
-/** The lines of a batch (the ones that were kept): the watcher first, then OPENED, CLOSED, and the messages sources. */
+/** The group order of a batch. */
+const GROUPS = Object.freeze(['WATCHER', 'REPORT', 'CLOSE-REFUSED', 'OPENED', 'CLOSED', 'QUESTION', 'MESSAGE', 'SIGNAL', 'DELIVERY-FAILED']);
+
+/**
+ * The lines of a batch (the ones that were kept): the watcher (and MERGED) first, then REPORT, CLOSE-REFUSED, OPENED, CLOSED, and the
+ * messages sources. An item has one `line`, or `lines` when it goes on over several (a REPORT and its `diff --stat`).
+ */
 export function batchLines(kept) {
-  return ['WATCHER', 'OPENED', 'CLOSED', 'QUESTION', 'MESSAGE', 'SIGNAL', 'DELIVERY-FAILED'].flatMap((group) => kept.filter((item) => item['group'] === group).map((item) => item['line']));
+  return GROUPS.flatMap((group) => kept.filter((item) => item['group'] === group).flatMap((item) => (Array.isArray(item['lines']) ? item['lines'] : [item['line']])));
 }
 
 /** Adds one to the count of a cause. */
@@ -337,3 +347,232 @@ export const deliveryExpired = (item, nowMs) => nowMs - Date.parse(item['ts']) >
 export const deliveryFailed = (address, id) => ({
   cause: 'DELIVERY-FAILED', keep: true, group: 'DELIVERY-FAILED', key: `d:${id}:${address}`, line: `DELIVERY-FAILED ${address} ${id}`,
 });
+
+// ---------------------------------------------------------------------------------------------
+// The reports of the sessions: REPORT, and the bound of its `diff --stat`
+
+const SHA_RE = /^[0-9a-f]{7,64}$/;
+const DIFF_FILES_MAX = 40;
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+const isSha = (value) => isStr(value) && SHA_RE.test(value);
+const isChange = (value) => isObj(value) && isStr(value['project']) && value['project'] !== '' && Number.isSafeInteger(value['number']) && value['number'] > 0;
+const isIntegration = (value) => isObj(value) && isSha(value['old']) && isSha(value['merge']);
+
+/**
+ * The range of commits that a report names: the integration (`{ old, merge }`) wins, else the change at its SHA (`{ kind: 'change',
+ * head }`: the caller takes the merge base of the base branch and the SHA), else `null`. A value that is not a SHA is nothing, never a throw.
+ */
+export function reportRange(fields) {
+  if (!isObj(fields)) return null;
+  const { integration, change, sha } = fields;
+  if (isIntegration(integration)) return { kind: 'integration', old: integration['old'], merge: integration['merge'] };
+  if (isChange(change) && isSha(sha)) return { kind: 'change', head: sha };
+  return null;
+}
+
+/**
+ * The text of `git diff --stat` -> the lines to print: the first `maxFiles` file lines (the leading space of git dropped, control
+ * characters removed), `\u2026 and <n> more file(s)` when some were left out, then the totals line. Nothing for an empty text.
+ */
+export function boundDiffStat(text, { maxFiles = DIFF_FILES_MAX } = {}) {
+  if (!isStr(text)) return [];
+  const lines = stripVTControlCharacters(text).split('\n').map((line) => line.replace(CONTROL_RE, '').replace(/^ /, '').trimEnd()).filter((line) => line.trim() !== '');
+  if (lines.length === 0) return [];
+  const hasTotals = /^\d+ files? changed/.test(lines.at(-1));
+  const totals = hasTotals ? [lines.at(-1)] : [];
+  const files = hasTotals ? lines.slice(0, -1) : lines;
+  const kept = files.slice(0, maxFiles);
+  const left = files.length - kept.length;
+  return [...kept, ...(left > 0 ? [`\u2026 and ${left} more file(s)`] : []), ...totals];
+}
+
+/** The lines under a REPORT: `  diff --stat:` and the bound stat indented by four spaces, or `unavailable` when the range was not read (`null`). */
+export function diffStatLines(text) {
+  if (text === null || text === undefined) return ['  diff --stat: unavailable'];
+  const lines = boundDiffStat(text);
+  return lines.length === 0 ? ['  diff --stat: empty'] : ['  diff --stat:', ...lines.map((line) => `    ${line}`)];
+}
+
+const reportName = (value) => flat(isStr(value) ? value : '?');
+
+/** The facts of a `report` line that a REPORT prints. A value outside its table is dropped with a warning, never cast. */
+function reportFacts(entry, warnings) {
+  const facts = {};
+  let verdict = entry['verdict'];
+  if (verdict === undefined && isStr(entry['summary'])) verdict = /^Verdict: (\S+)$/.exec(entry['summary'])?.[1];
+  if (verdict !== undefined) {
+    if (isStr(verdict) && REPORT_VERDICTS.includes(verdict)) facts['verdict'] = verdict;
+    else warnings.push(`warning: registry: report verdict ${JSON.stringify(verdict)} is not in the table (${REPORT_VERDICTS.join('|')}), dropped`);
+  }
+  if (entry['change'] !== undefined) {
+    if (isChange(entry['change'])) facts['change'] = { project: entry['change']['project'], number: entry['change']['number'] };
+    else warnings.push('warning: registry: report change is not { project, number }, dropped');
+  }
+  if (entry['sha'] !== undefined) {
+    if (isSha(entry['sha'])) facts['sha'] = entry['sha'];
+    else warnings.push('warning: registry: report sha is not a SHA, dropped');
+  }
+  if (entry['integration'] !== undefined) {
+    if (isIntegration(entry['integration'])) facts['integration'] = { old: entry['integration']['old'], merge: entry['integration']['merge'] };
+    else warnings.push('warning: registry: report integration is not { old, merge } made of SHAs, dropped');
+  }
+  if (isStr(entry['detail']) && entry['detail'] !== '') facts['detail'] = entry['detail'];
+  return facts;
+}
+
+/** `REPORT <name> verdict=<verdict>[ change=<project>!<number>][ sha=<8>][ integration=<old8>..<merge8>][ detail=<path>]`, in that order. */
+export function reportLine(name, facts) {
+  const parts = [`REPORT ${reportName(name)}`];
+  if (facts['verdict']) parts.push(`verdict=${facts['verdict']}`);
+  if (facts['change']) parts.push(`change=${flat(facts['change']['project'])}!${facts['change']['number']}`);
+  if (facts['sha']) parts.push(`sha=${facts['sha'].slice(0, 8)}`);
+  if (facts['integration']) parts.push(`integration=${facts['integration']['old'].slice(0, 8)}..${facts['integration']['merge'].slice(0, 8)}`);
+  if (facts['detail']) parts.push(`detail=${flat(facts['detail'])}`);
+  return parts.join(' ');
+}
+
+/** The last `launched` line that speaks of a session: by `sessionId`, else by name. */
+function launchOf(entries, report) {
+  const byId = isStr(report['sessionId']) && report['sessionId'] !== '';
+  return entries.findLast((entry) => entry['event'] === 'launched' && (byId ? entry['sessionId'] === report['sessionId'] : isStr(report['name']) && entry['name'] === report['name'])) ?? null;
+}
+
+/**
+ * The reports that the orchestrator has to be told, from the registry entries: a `report` line whose `to` is a name the orchestrator
+ * bore (a report to a launcher is not for it), written in the last 24 hours, not printed yet (`seen` holds the keys). Returns
+ * `{ decisions, warnings }`; a decision carries the `range` to read and the `launch` (worktree and repository) to read it in.
+ */
+export function decideReports({ entries, nowMs, seen }) {
+  const warnings = [];
+  const decisions = [];
+  const list = Array.isArray(entries) ? entries : [];
+  const names = new Set(list.filter((entry) => isObj(entry) && entry['event'] === 'orchestrator' && isStr(entry['name']) && entry['name'] !== '').map((entry) => entry['name']));
+  for (const entry of list) {
+    if (!isObj(entry) || entry['event'] !== 'report' || !isStr(entry['to']) || !names.has(entry['to']) || !recent(entry['ts'], nowMs)) continue;
+    const key = `r:${isStr(entry['sessionId']) && entry['sessionId'] !== '' ? entry['sessionId'] : reportName(entry['name'])}|${entry['ts']}`;
+    if (seen.has(key)) continue;
+    const facts = reportFacts(entry, warnings);
+    const launch = launchOf(list, entry);
+    decisions.push({
+      cause: 'REPORT',
+      keep: true,
+      group: 'REPORT',
+      key,
+      line: reportLine(entry['name'], facts),
+      range: reportRange(facts),
+      launch: launch === null ? null : { worktree: isStr(launch['worktree']) ? launch['worktree'] : null, repo: isStr(launch['repo']) ? launch['repo'] : null },
+    });
+  }
+  return { decisions, warnings };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The closure on a `pushed` verdict
+
+const CLOSE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const CLOSE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]{7,127}$/;
+const REASON_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const ACTIVE = Object.freeze(['working', 'blocked']);
+
+/**
+ * The retry of a closure: a refusal whose reasons are ALL transient ("not yet": the session is still finishing its turn, or its
+ * state cannot be read for a moment) does not consume the closure. It is tried again every `everyMs`, for `maxMs` after the first
+ * try; a durable refusal, or the end of that time, says one line. Same table as the watcher of the private side.
+ */
+export const CLOSE_RETRY = Object.freeze({ maxMs: 10 * 60 * 1000, everyMs: 30_000 });
+export const TRANSIENT_REASONS = Object.freeze(['session-active', 'state-unreadable', 'facts-unreadable']);
+
+/** The newest verdict line of a session (by its time, a tie goes to the later line), or `null`. */
+function newestVerdict(entries, sessionId) {
+  let best = null;
+  let bestMs = Number.NEGATIVE_INFINITY;
+  for (const entry of entries) {
+    if (entry['event'] !== 'verdict' || entry['sessionId'] !== sessionId) continue;
+    const ms = Date.parse(entry['ts']);
+    if (Number.isFinite(ms) && ms >= bestMs) {
+      best = entry;
+      bestMs = ms;
+    }
+  }
+  return best === null ? null : { entry: best, ms: bestMs };
+}
+
+/**
+ * The sessions to close because their newest verdict is `pushed`. Every condition fails closed:
+ *   - the session was launched by a session of the lineage of the orchestrator (`launcherSessionId`), and is not one itself;
+ *   - its newest verdict is `pushed`, recorded by that session under its own name, after the launch and within the last 24 hours;
+ *   - no `closed` line of the session is as new as that verdict (a closed session, or one that was closed since);
+ *   - no `state` line (`working` or `blocked`) and no `report` line of the session is newer than that verdict (it worked again since);
+ *   - the name and the session id are safe to pass as arguments.
+ * `{ candidates: [{ name, sessionId, ts }], warnings }`. A registry with a line that could not be read must not be given: the caller
+ * closes nothing then.
+ */
+export function decideClosures({ entries, nowMs }) {
+  const warnings = [];
+  const candidates = [];
+  const list = Array.isArray(entries) ? entries.filter(isObj) : [];
+  const { lineage } = orchestratorOf(list);
+  const launches = new Map();
+  for (const entry of list) if (entry['event'] === 'launched' && isStr(entry['sessionId']) && entry['sessionId'] !== '') launches.set(entry['sessionId'], entry);
+  for (const [sessionId, launch] of launches) {
+    const found = newestVerdict(list, sessionId);
+    if (found === null || found.entry['verdict'] !== 'pushed') continue;
+    const { entry: verdict, ms } = found;
+    if (!isStr(launch['launcherSessionId']) || !lineage.has(launch['launcherSessionId']) || lineage.has(sessionId)) continue;
+    if (verdict['name'] !== launch['name'] || !(ms > Date.parse(launch['ts']))) continue;
+    const age = nowMs - ms;
+    if (age >= MESSAGES.replayMs || age < -TIMING.closedSkewMs) continue;
+    const closedSince = list.some((entry) => entry['event'] === 'closed' && speaksOf(entry, sessionId) && !(Date.parse(entry['ts']) < ms));
+    if (closedSince) continue;
+    // A verdict is the state of the work when it was written: a session that worked again since (a state line `working` or `blocked`,
+    // or a report of its own, newer than the verdict) has said nothing about what it did after; the verdict is stale and closes nothing.
+    const resumed = list.some((entry) => speaksOf(entry, sessionId) && ((entry['event'] === 'state' && ACTIVE.includes(entry['state'])) || entry['event'] === 'report')
+      && Date.parse(entry['ts']) > ms);
+    if (resumed) continue;
+    if (!isStr(launch['name']) || !CLOSE_NAME_RE.test(launch['name']) || !CLOSE_ID_RE.test(sessionId)) {
+      warnings.push('warning: registry: a pushed verdict names a session whose name or id cannot be passed as an argument, skipped');
+      continue;
+    }
+    candidates.push({ name: launch['name'], sessionId, ts: verdict['ts'] });
+  }
+  return { candidates, warnings };
+}
+
+/** What a reservation is made of: the session and the time of the verdict line (the caller hashes it into a folder name). */
+export const closureReservation = ({ sessionId, ts }) => `${sessionId}|${ts}`;
+
+/** The arguments of the closure of the work of a session (after the program). */
+export const closeArgv = ({ name, sessionId }) => ['close', name, '--session-id', sessionId, '--work-pushed', '--json'];
+
+/** The reasons of a refusal that `close --json` printed (`ok: false`), `null` when the answer is not that. */
+function refusalReasons(out) {
+  try {
+    const parsed = JSON.parse(out);
+    if (isObj(parsed) && parsed['ok'] === false && Array.isArray(parsed['reasons'])) return parsed['reasons'].filter((reason) => isStr(reason) && REASON_RE.test(reason));
+  } catch { /* The answer is not JSON: the failure is said by the caller. */ }
+  return null;
+}
+
+/** What an answer of `close` is: `success` (exit 0), `transient` (a refusal with transient reasons only: try again), or `durable`. */
+export function closeKind({ code, out }) {
+  if (code === 0) return 'success';
+  const reasons = refusalReasons(out);
+  return code === 1 && reasons !== null && reasons.length > 0 && reasons.every((reason) => TRANSIENT_REASONS.includes(reason)) ? 'transient' : 'durable';
+}
+
+/**
+ * The outcome of a closure -> the decision to keep (a `CLOSE-REFUSED <name> \u2014 <reasons>` line), or `null` for a success (exit 0 says
+ * nothing). A refusal is `{ ok: false, reasons }`; anything else that is not a success is said too, with a reason of its own.
+ */
+export function closeOutcome(candidate, { code, out }) {
+  if (code === 0) return null;
+  let reasons = refusalReasons(out);
+  if (reasons === null || reasons.length === 0) reasons = [code === 1 ? 'refused-unreadable' : 'close-failed'];
+  return {
+    cause: 'CLOSE-REFUSED',
+    keep: true,
+    group: 'CLOSE-REFUSED',
+    key: `c:${closureReservation(candidate)}`,
+    line: `CLOSE-REFUSED ${candidate['name']} \u2014 ${reasons.join(', ')}`,
+  };
+}

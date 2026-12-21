@@ -226,11 +226,18 @@ present when they apply; a field that is not in this table is never written.
 | `launcherSessionId` | Session id of the session that ran `launch`, when the command ran inside a session (`launched`); absent otherwise. |
 | `tmux` | On `window`: `{ socket, server_pid, server_started, window_id, pane_id }`. `socket` is the configured server name; PID and start time are positive integers; window and pane are tmux IDs such as `@7` and `%8`. |
 | `state` | One of `working`, `blocked`, `idle`, `stopped`, `done`, `failed`, `closed`, `unknown`. |
-| `branch` | Name of the local branch that was deleted, on `cleaned` only (absent when it was not deleted). |
+| `branch` | On `cleaned`: the local branch that was deleted (absent when it was not deleted). On `closed` (stop options of `close`): the branch of the launch worktree. On `assigned`: the branch that was assigned. |
 | `cost` | `{ durationMs, costUsd, lowerBound }` of the task, on `cleaned` only: see "Task cost". |
 | `partial` | `true` when a removal failed after the session was stopped, `false` otherwise, on `cleaned` only. |
 | `reasons` | List of refusal reasons, on `close-refused` only. |
-| `verdict` | `closable` or `remaining`, on `verdict` only. |
+| `verdict` | `closable`, `remaining` or `pushed` on `verdict`; `done`, `blocked` or `question` on `report` (the `Verdict:` of the report). |
+| `proposal` | The id of a proposal, `p-<8 hex>`: on `launched` when the session came from a proposal, on `proposal-withdrawn`. |
+| `mode` | How a `closed` line was stopped when it was not the plain guard: `work-pushed`, `relieved` or `forced`. |
+| `relievedBy` | Name of the session that took over, on a `closed` line of mode `relieved`. |
+| `sha` | On `closed` of the stop options: the head (40 hexadecimal digits) of the launch worktree. On `report`: the `SHA:` as written (7 to 40 digits). |
+| `left` | On `closed` of the stop options: what the stop left in place, `[{ type: worktree\|branch, target }]` (20 items at most). |
+| `lifted`, `reason` | On `close-forced`: the refusals that `--force` lifted (a subset of the three liftable ones) and the free-text reason (scrubbed, 300 characters at most). |
+| `change`, `integration` | On `report`: `{ project, number }` of the change and `{ old, merge }` of a local integration, as the report gave them (never written when the report did not give them). |
 | `to` | Destination of a message, on `report` only. |
 | `summary` | First line of the message, scrubbed, at most 200 characters, on `report` only. |
 | `detail` | Absolute path of the file that a `report` command named after `Detail:`, on `report` only. |
@@ -239,15 +246,18 @@ present when they apply; a field that is not in this table is never written.
 
 | `event` | Written by | When |
 |---|---|---|
-| `launched` | `launch --confirm` | a managed session was launched |
+| `launched` | `launch --confirm` | a managed session was launched (`proposal` when it came from `launch --proposal`) |
 | `window` | `open`, `launch --confirm`, `resume --confirm` | a tmux window was created for a registered session; both `name` and `sessionId` are required |
 | `orchestrator` | `orchestrator --set` | the address that sessions report to was set or changed (`name`, `ref`, `sessionId`, `pid`) |
 | `state` | `status` | the state of a launched session changed since the last line that recorded it, or the harness now lists a session that was launched without a session id |
-| `verdict` | `verdict` | a plan session recorded that it can be closed (`closable`) or that something remains (`remaining`) |
+| `verdict` | `verdict` | a plan session recorded that it can be closed (`closable`), that something remains (`remaining`), or that its work is pushed and a merge is pending (`pushed`) |
+| `assigned` | `assign` | a worktree or a branch was assigned to a session (`worktree`, `branch`); `close` judges it with the rest |
+| `proposal-withdrawn` | `withdraw` | a pending proposal was retired (`name`, `proposal`) |
+| `close-forced` | `close --force` | the guard was lifted for the refusals in `lifted`, for `reason`; written before the `closed` line it explains |
 | `close-refused` | `close` | the guard refused; `reasons` says why (not written by `--check`) |
-| `closed` | `close`, `close-and-clean` | the session was stopped after the guard accepted |
+| `closed` | `close`, `close-batch --confirm`, `close-and-clean` | the session was stopped after the guard accepted; the stop options of `close` add `mode`, `branch`, `sha` and `left` (and `relievedBy`) |
 | `cleaned` | `close-and-clean` | the worktree and the local branch of a closed session were removed (`worktree`, `branch`, `cost`, `partial`); written once `closed` is, with only the gestures that worked |
-| `report` | the `report` command, the `report-detect` hook | a launched session reported to its launcher or to the orchestrator (`report`), or sent a message to another session (the hook) |
+| `report` | the `report` command, the `report-detect` hook | a launched session reported to its launcher or to the orchestrator (`report`, with `verdict`, `change`, `sha` and `integration` when the report gave them), or sent a message to another session (the hook) |
 
 `list` writes nothing. `orchestrator --set` writes no `state` line.
 
@@ -308,9 +318,10 @@ the error output, an unknown `state` is recorded as `unknown`, an unknown reason
 object. On a `cleaned` line, a `cost` that is not `{ durationMs >= 0, costUsd >= 0, lowerBound: boolean }`
 and a `partial` that is not a boolean are dropped from the line, with a `warning:`, never cast.
 
-There are 24 reasons. The first twelve are the refusals of `close`; the twelve after them are
-added by `close-and-clean` (its guard is a separate one, described under `close-and-clean`). The
-vocabulary is one: any of the 24 is accepted in `reasons`, and a twenty-fifth is dropped.
+There are 27 reasons. The first twelve are the refusals of `close`; the twelve after them are
+added by `close-and-clean` (its guard is a separate one, described under `close-and-clean`); the
+last three belong to the options of `close`. The vocabulary is one: any of the 27 is accepted in
+`reasons`, and a twenty-eighth is dropped.
 
 The reasons of `close`:
 
@@ -347,6 +358,17 @@ The reasons added for `close-and-clean`:
 | `partial-cleanup` | the session is stopped, but a removal was refused by git |
 
 `session-active`, `worktree-dirty`, `change-open` and `facts-unreadable` are shared with `close`.
+
+The reasons added for the options of `close` (`--relieved-by`, `--force`):
+
+| Reason | Meaning |
+|---|---|
+| `successor-not-found` | no registered open session has the name given to `--relieved-by` |
+| `plan-different` | the successor works on another plan than the outgoing session |
+| `attribution-doubtful` | several worktrees or branches could belong to the session, and none was assigned (liftable by `--force`) |
+
+`--force` lifts exactly three reasons, in this order: `worktree-dirty`, `other-work-not-integrated` and
+`attribution-doubtful`. Every other reason refuses whatever the reason given.
 
 ### The `report-detect` hook
 
@@ -559,10 +581,46 @@ in `docs/thread.md`). Treat the journal folder as trusted, and do not read `from
 
 ### `verdict`
 
-`verdict --name N --closable | --remaining` appends a `verdict` line for a session the tool
-launched (`not-registered` otherwise). It is run by the **plan session itself** at the end of its
-plan, after `/ask-can-close`. A verdict older than later activity of the session is stale and the
-guard of `close` ignores it.
+`verdict --name N --closable | --remaining | --pushed` appends a `verdict` line for a session the tool
+launched (`not-registered` otherwise); exactly one of the three flags is required. `--closable` and
+`--remaining` are run by the **plan session itself** at the end of its plan, after `/ask-can-close`. A
+verdict older than later activity of the session is stale and the guard of `close` ignores it.
+`--pushed` says that the work is entirely pushed and reported while the merge is pending: it is the
+verdict on which the monitor stops the session with `close --work-pushed` (nothing is deleted). It is
+never the all-clear of the plain `close`, which still wants `closable`. When the session is acting
+(`working` or `blocked`) and that state was not recorded yet, `verdict` writes the `state` line before its
+own, so that a `state` line newer than a verdict means work done after it. Neither `verdict` nor `assign` checks who runs it: the registry folder is trusted, and the
+guard of `close` (not these two verbs) decides what is stopped.
+
+### `assign`
+
+`assign --name N [--worktree W] [--branch B]` (at least one of the two) appends an `assigned` line for a
+session the tool launched (`not-registered` otherwise). The worktree must be a linked worktree of the
+repository of the session (`worktree-other-repository` otherwise; its real path is recorded) and the
+branch a local branch of it (`branch-unknown`). `close` then judges what was assigned (clean, pushed)
+together with what it finds by itself.
+
+### `propose`, `launch --proposal`, `withdraw`
+
+A **proposal** is a launch that waits for a go. `propose` takes the options of `launch` except
+`--confirm` (a usage error: the go is a human gesture) and `--proposal`. It runs the guards of `launch`
+once, then freezes the proposal under `<state folder>/proposals/` and launches **nothing**:
+
+| File | Content |
+|---|---|
+| `<id>.md` | the exact bytes of the prompt file (mode 0600; the folder is 0700); `id` is `p-<8 hex>` |
+| `<id>.json` | the record: name, plan, worktree, tier, harness, directories, permission mode, size and SHA-256 of the prompt |
+| `<id>.lock` | exists only while a launch or a withdrawal of the proposal runs (created `O_EXCL`; one whose process is gone and that is older than 3 minutes is taken over) |
+
+Text: `Proposal <id> recorded (nothing was launched): <name>.`; with `--json`: `{ "proposal": "<id>", "name", ... }`.
+
+`launch --proposal <id> --confirm [--json]` launches the frozen proposal with the guards of `launch`
+replayed at that moment, from the frozen copy of the prompt and not from the file as it is now. It takes
+no other option (`mixed-options`). The `launched` line carries `proposal`. `withdraw --proposal <id>`
+retires a pending proposal with a `proposal-withdrawn` line. Both refuse with `proposal-unknown` (no such
+id), `proposal-withdrawn`, `proposal-launched` and `proposal-in-progress` (the lock is held); `launch`
+also with `proposal-modified` (the copy changed since the proposal, by size or by SHA-256). A refusal
+leaves the proposal pending.
 
 ### `report`
 
@@ -604,7 +662,9 @@ a `sessionId`" above explains, keeps `sender-unresolved` and the name of its rep
    for a merge request): `https://<host>/<owner>/<repository>/pull/<n>` or
    `https://<host>/<group>/.../<project>/-/merge_requests/<n>`, nothing else.
 2. **The journal**: one `report` line with the name and session id of the sender, `to` (the name of
-   the recipient), a `summary` (verdict, change, short SHA) and the `detail` path.
+   the recipient), a `summary` (verdict, change, short SHA), the `detail` path and the fields that
+   the report gave, as written: `verdict`, `change` (`{ project, number }`), `sha` and `integration`
+   (`{ old, merge }`). A field that the report did not give is not written.
 3. **The forge watcher**, for a `done` report with a change **of the repository of the sender** only:
    the ORCHESTRATOR (its name) is subscribed to the merge of the change, as `forge-watch.mjs subscribe`
    does (the same subscription gives the same id). The repository is the `origin` of the worktree
@@ -788,6 +848,7 @@ $ node scripts/sessions.mjs status --json
 
 ```
 node scripts/sessions.mjs close <name> [--session-id S] [--check] [--json] [--base B] [--forge gh|glab|none]
+                                        [--work-pushed | --relieved-by <next> | --force --reason <text>]
 ```
 
 The facts are collected **at the moment of closing**, never from an earlier reading, and the guard
@@ -839,6 +900,80 @@ Other refusals: `ambiguous-target` (`--session-id` matches no session of that na
 `name-ambiguous` (several sessions of that name: designate one with `--session-id`),
 `already-closed`, `forge-none-needs-local-remote`, `forge-mismatch`; and for `launch`, `invalid-launch`
 (the harness adapter rejected a value of the command).
+
+**The options that stop a session without deleting anything.** Each one judges less than the plain
+guard, still fails closed, and appends a `closed` line that says how (`mode`) and what stays in place
+(`left`: the worktrees and the branches, none of them deleted). At most one of the three can be given
+(a usage error otherwise). They let an `idle` session through (it finished its turn); a session that is
+working or blocked is still `session-active`.
+
+- `--work-pushed` stops a session whose work is entirely pushed (every worktree it can have left is
+  clean, every commit is on the remote, the branch is known), whatever the plan, the change or the
+  verdict. Refusals: `worktree-dirty`, `unpushed-commits`, `unknown-branch`, and the identity ones. The
+  `closed` line has `mode: work-pushed`, `branch`, `sha` and `left`. It is what the monitor runs on a
+  `pushed` verdict. `fix` finds the kept worktree through that line.
+- `--relieved-by <next>` is a handover. It wants a `closable` verdict newer than the activity
+  (`verdict-missing`, `verdict-remaining`, `verdict-stale`) and a successor: a registered open session
+  of the tool that is working, other than the session itself (`self`), on the same plan
+  (`successor-not-found`, `plan-different`). A dirty worktree, unpushed commits and a plan that is not
+  done are admitted: nothing is deleted and the successor goes on in the same worktree. The `closed`
+  line has `mode: relieved` and `relievedBy`.
+- `--force --reason <text>` lifts, for this one call, exactly the three refusals that are judgment
+  calls about work that stays in place: `worktree-dirty`, `other-work-not-integrated`,
+  `attribution-doubtful`. The reason is mandatory (without it, or with `--reason` alone, a usage error).
+  Anything else still refuses and then nothing is stopped and nothing is written as forced: an acting
+  session, a missing or stale verdict, a plan that is not done, an open change, unpushed commits, the
+  identity of the session. When something was lifted the tool stops the session, appends a
+  `close-forced` line (`lifted`, `reason`), then the `closed` line (`mode: forced`). `forced-closures`
+  lists them. A dirty worktree is never deleted: `--force` only lets the session be stopped.
+  With `--check` the answer names what the force would lift (`lifted`, in `--json` and in the text),
+  and nothing is written. The order is deliberate: the stop comes first, then `close-forced`, then
+  `closed`, so that a stop that fails never leaves an audit line for a closure that did not happen; the
+  limit is that a crash between the stop and the audit line leaves a stopped session with no
+  `close-forced` line.
+- Whatever the option, a session never stops itself: when the caller is the target (its
+  `CLAUDE_CODE_SESSION_ID`), or when the process of the target is the running command or one of its
+  ancestors, `close` (also `close-batch`) refuses `self`, and `--force` does not lift it.
+
+### `close-batch`
+
+`close-batch [--confirm] [--json]` judges every open registered session with the guard of `close` (the
+orchestrator is never a candidate, nor the session that runs the command). Without `--confirm` it only
+lists, and **nothing is written and nothing is stopped**; with `--confirm` it stops the closable ones
+only and exits 1 while some are refused. Text: `<n> closable, <m> refused.` (`<n> closed, <m> refused.`)
+then one `  Closable: <name> (<sessionId>)` / `  Closed:` / `  Refused: <name> (<sessionId>) - <reasons>`
+line per session. `--json`: `{ confirmed, closable | closed: [{ name, sessionId }], refused: [{ name, sessionId, reasons }] }`.
+It takes no argument and writes no `close-refused` line.
+
+### `forced-closures`
+
+`forced-closures [--since <date>] [--json]` lists the `close-forced` lines, oldest first, with what was
+lifted and why. `--since` takes `YYYY-MM-DD` (UTC) or a full ISO instant with its zone; anything else is
+a usage error. Read only. `--json`: `{ forcedClosures: [{ ts, name, lifted, reason }] }`.
+
+### `fix`
+
+```
+node scripts/sessions.mjs fix --change <n> [--repo <path>] [--dry-run] [--json]
+```
+
+A session stopped by `close --work-pushed` left its worktree on the branch of its change. When the
+pipeline at the head of that change is red, `fix` starts a correction session in that worktree. It
+reads the change from the forge, finds the `closed` line of mode `work-pushed` for the branch of the
+change, and reads the last event of the change in the stream of the forge watcher
+(`<state folder>/forge-watch/events.jsonl`). It refuses (exit 1, `Fix refused:` then one
+`  - <reason>: <advice>` line per reason; `--json`: `{ ok: false, reasons }`) unless all of these hold:
+the change is readable and open (`change-unreadable`, `change-not-open`), its branch is valid and not a
+protected one (`branch-invalid`), a session stopped by `--work-pushed` left a worktree on it
+(`session-not-found`), that worktree still exists (`worktree-absent`), is on the branch
+(`worktree-different`), is clean (`worktree-dirty`), is at the head of the change (`head-differs`), is not
+used by an open session (`worktree-occupied`), and the last event of the change is `ci.failed` at that
+head (`no-red-ci`). With `--dry-run` nothing is written or launched: it prints the brief that the
+session would get (the change, the head, the red job and the cleaned tail of its trace). Otherwise it
+writes the brief under `<state folder>/corrections/` (a folder forced to 0700, in a new file `<name>-<12 hex>.md`
+created with `O_EXCL`, never through a link) and launches a session named
+`FIX-<change>-<short sha>` (tier `standard`, the plan of the stopped session) with the guards of `launch`.
+It only reads from the forge.
 
 ### `close-and-clean`
 
@@ -1359,6 +1494,29 @@ cost: see "Task cost"). `<n>` is the number of tokens over 1000 with at most 3 d
 grouping and no trailing zero: `250k`, `200.001k`. A `CONTEXT` line only **rides on a batch**: a high
 context with nothing else to say is not a batch, and `/overview` is the way to check it at any time.
 A transcript that cannot be read gives the batch without the line, with a `warning:`.
+
+**Closure on a `pushed` verdict.** When the newest verdict of an open session that the orchestrator
+launched (its `launcherSessionId` is in the lineage of the orchestrator) is `pushed`, the monitor runs
+`sessions.mjs close <name> --session-id <id> --work-pushed --json`, once per verdict. Everything fails
+closed: the verdict must be recorded by the session under its own name, after its launch, within the last
+24 hours; no `closed` line of the session may be as new as it; **no `state` line `working` or `blocked`,
+and no `report` line, of the session may be newer than it** (a session that worked again since has said
+nothing about what it did after); and a registry with a line that cannot be read closes nothing. Only a
+`pushed` verdict closes: a report, even a clean one, never does.
+
+A session records its verdict during its turn, so the first try often meets `session-active`. A refusal
+whose reasons are **all transient** (`session-active`, `state-unreadable`, `facts-unreadable`) does not
+consume the closure: it is tried again every 30 seconds for 10 minutes after the first try, with no
+line. A success, a durable refusal (any other reason, or an answer that is not a refusal with reasons)
+or the end of the 10 minutes consumes it, and a refusal prints one `CLOSE-REFUSED <name> — <reasons>`
+line, once. The try is reserved by creating the folder `monitor/closures/<sha256 of "<session id>|<ts of
+the verdict line>">` (`mkdir`, atomic), so two monitors never run it twice; a transient refusal releases
+the folder and keeps `monitor/closures/<same hash>.retry` (`{ first, last }`, in milliseconds), which is
+removed when the closure is consumed or the session is no longer a candidate. The files and the
+folder are 0700 / 0600; a replay of the registry does not run a consumed closure again.
+A session that was not launched through the `claude --bg` path of `launch` has no `launcherSessionId`
+on its `launched` line: the sessions launched through the tmux runner or an OpenCode session
+supervised by the tool are never selected by this closure (fail closed); close them by hand.
 
 **State.** `monitor/cursor.json` (replaced) says where the last pass stopped. If it is missing or
 invalid, the monitor starts at the current end of the watcher journal and takes the current session

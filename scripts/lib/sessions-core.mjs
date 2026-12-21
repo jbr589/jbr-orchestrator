@@ -18,7 +18,9 @@ const posix = path.posix;
 // Vocabularies
 
 /** Events of the journal (closed table). */
-export const EVENTS = Object.freeze(['launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned', 'window']);
+export const EVENTS = Object.freeze([
+  'launched', 'state', 'close-refused', 'closed', 'verdict', 'orchestrator', 'report', 'cleaned', 'window', 'assigned', 'proposal-withdrawn', 'close-forced',
+]);
 /** States of a session (closed table). `closed` means closed by the tool. */
 export const STATES = Object.freeze(['working', 'blocked', 'idle', 'stopped', 'done', 'failed', 'closed', 'unknown']);
 /** States in which a session can still act: never closable. */
@@ -26,14 +28,43 @@ export const ACTIVE_STATES = Object.freeze(['working', 'blocked', 'idle']);
 /** States that the close guard lets through (`closed` = already closed, handled by the caller). */
 const TERMINAL_STATES = new Set(['stopped', 'done', 'failed', 'closed']);
 /** Verdicts a session records at the end of its plan. */
-export const VERDICTS = Object.freeze(['closable', 'remaining']);
-/** Reasons why a close is refused (closed table); the last twelve belong to `close-and-clean`. */
+export const VERDICTS = Object.freeze(['closable', 'remaining', 'pushed']);
+/** Verdicts of a report (the `Verdict:` label of `report-core.mjs`). */
+export const REPORT_VERDICTS = Object.freeze(['done', 'blocked', 'question']);
+/** How a `closed` line says the session was stopped (when it is not by the plain guard). */
+export const CLOSE_MODES = Object.freeze(['work-pushed', 'relieved', 'forced']);
+/** What a stop leaves in place (`left` of a `closed` line). */
+export const LEFT_TYPES = Object.freeze(['worktree', 'branch']);
+/** Reasons why a close is refused (closed table); twelve belong to `close-and-clean`, the last three to the options of `close`. */
 export const REASONS = Object.freeze([
   'not-registered', 'session-active', 'state-unreadable', 'plan-not-done', 'change-open', 'worktree-dirty',
   'unpushed-commits', 'unknown-branch', 'verdict-missing', 'verdict-remaining', 'verdict-stale', 'facts-unreadable',
   'session-not-found', 'session-ambiguous', 'self', 'not-linked-worktree', 'worktree-shared', 'protected-branch',
   'change-not-merged', 'not-integrated', 'other-work-not-integrated', 'cost-unreadable', 'stop-failed', 'partial-cleanup',
+  'attribution-doubtful', 'successor-not-found', 'plan-different',
 ]);
+
+/**
+ * The only refusals that `close --force --reason` may lift: judgment calls about work that stays in place, since a stop deletes
+ * nothing. Never in this list, whatever the reason given: the identity of the session (`not-registered`, `session-not-found`,
+ * `session-ambiguous`, `self`, `stop-failed`, `facts-unreadable`), a session that is acting, the verdict, the plan, an open change and
+ * any commit that is not pushed.
+ */
+export const FORCE_LIFTABLE = Object.freeze(['worktree-dirty', 'other-work-not-integrated', 'attribution-doubtful']);
+
+/** `reasons` -> `{ lifted, remaining }`: what `--force` lifts and what still refuses, order kept. Anything but a list is nothing. */
+export function splitForced(reasons) {
+  const list = Array.isArray(reasons) ? reasons : [];
+  return { lifted: list.filter((reason) => FORCE_LIFTABLE.includes(reason)), remaining: list.filter((reason) => !FORCE_LIFTABLE.includes(reason)) };
+}
+
+/** The longest reason of a forced close, in characters. */
+export const FORCE_REASON_MAX = 300;
+/** The longest `left` list of a `closed` line. */
+const LEFT_MAX = 20;
+const PROPOSAL_ID = /^p-[0-9a-f]{8}$/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
+const REPORT_SHA = /^[0-9a-f]{7,40}$/i;
 
 export const SCHEMA = 1;
 const SUMMARY_MAX = 200;
@@ -151,6 +182,64 @@ export function journalEvent(fields, { now = new Date() } = {}) {
       else warnings.push(`warning: journal: sessionNumber ${JSON.stringify(number)} is not an integer of 1 or more, dropped`);
     }
   }
+  if (event === 'launched' || event === 'proposal-withdrawn') {
+    const proposal = input['proposal'];
+    if (proposal !== undefined && proposal !== null) {
+      if (isStr(proposal) && PROPOSAL_ID.test(proposal)) line['proposal'] = proposal;
+      else warnings.push(`warning: journal: proposal ${JSON.stringify(proposal)} is not p-<8 hex>, dropped`);
+    }
+  }
+  if (event === 'proposal-withdrawn' && line['proposal'] === undefined) {
+    return { line: null, warnings: [...warnings, 'warning: journal: proposal-withdrawn requires a proposal id, line dropped'] };
+  }
+  if (event === 'assigned' || event === 'closed') {
+    const branch = input['branch'];
+    if (isStr(branch) && clean(branch) !== '') {
+      if (validBranchName(clean(branch))) line['branch'] = clean(branch);
+      else warnings.push(`warning: journal: branch ${JSON.stringify(branch)} is not a valid branch name, dropped`);
+    }
+  }
+  if (event === 'assigned' && line['worktree'] === undefined && line['branch'] === undefined) {
+    return { line: null, warnings: [...warnings, 'warning: journal: assigned requires a worktree or a branch, line dropped'] };
+  }
+  if (event === 'closed') {
+    const mode = input['mode'];
+    if (mode !== undefined && mode !== null) {
+      if (isStr(mode) && CLOSE_MODES.includes(mode)) line['mode'] = mode;
+      else warnings.push(`warning: journal: close mode ${JSON.stringify(mode)} is not in the table (${CLOSE_MODES.join('|')}), dropped`);
+    }
+    const sha = input['sha'];
+    if (sha !== undefined && sha !== null) {
+      if (isStr(sha) && FULL_SHA.test(sha)) line['sha'] = sha;
+      else warnings.push('warning: journal: sha of a closed line is not 40 lowercase hexadecimal digits, dropped');
+    }
+    const relievedBy = input['relievedBy'];
+    if (isStr(relievedBy) && NAME_RE.test(relievedBy)) line['relievedBy'] = relievedBy;
+    else if (relievedBy !== undefined && relievedBy !== null) warnings.push('warning: journal: relievedBy is not a session name, dropped');
+    const left = input['left'];
+    if (left !== undefined && left !== null) {
+      const kept = [];
+      for (const item of Array.isArray(left) ? left : []) {
+        if (isObj(item) && isStr(item['type']) && LEFT_TYPES.includes(item['type']) && isStr(item['target']) && clean(item['target']) !== '' && kept.length < LEFT_MAX) {
+          kept.push({ type: item['type'], target: clean(item['target']) });
+        } else warnings.push('warning: journal: an item of `left` is not { type: worktree|branch, target }, dropped');
+      }
+      line['left'] = kept;
+    }
+  }
+  if (event === 'close-forced') {
+    const lifted = [];
+    for (const reason of Array.isArray(input['lifted']) ? input['lifted'] : []) {
+      if (isStr(reason) && FORCE_LIFTABLE.includes(reason)) lifted.push(reason);
+      else warnings.push(`warning: journal: lifted reason ${JSON.stringify(reason)} is not liftable, dropped`);
+    }
+    const reason = isStr(input['reason']) ? clean(input['reason']).slice(0, FORCE_REASON_MAX) : '';
+    if (lifted.length === 0 || reason === '') {
+      return { line: null, warnings: [...warnings, 'warning: journal: close-forced requires a liftable reason and a free-text reason, line dropped'] };
+    }
+    line['lifted'] = lifted;
+    line['reason'] = reason;
+  }
   if (event === 'close-refused') {
     const valid = [];
     for (const reason of Array.isArray(input['reasons']) ? input['reasons'] : []) {
@@ -173,6 +262,27 @@ export function journalEvent(fields, { now = new Date() } = {}) {
     if (isStr(input['summary'])) line['summary'] = firstLine(input['summary']);
     const detail = input['detail'];
     if (isStr(detail) && isAbsolutePath(detail) && !CONTROL_RE.test(detail)) line['detail'] = detail;
+    const verdict = input['verdict'];
+    if (verdict !== undefined && verdict !== null) {
+      if (isStr(verdict) && REPORT_VERDICTS.includes(verdict)) line['verdict'] = verdict;
+      else warnings.push(`warning: journal: report verdict ${JSON.stringify(verdict)} is not in the table (${REPORT_VERDICTS.join('|')}), dropped`);
+    }
+    const sha = input['sha'];
+    if (sha !== undefined && sha !== null) {
+      if (isStr(sha) && REPORT_SHA.test(sha)) line['sha'] = sha;
+      else warnings.push('warning: journal: report sha is not 7 to 40 hexadecimal digits, dropped');
+    }
+    const change = input['change'];
+    if (change !== undefined && change !== null) {
+      if (isObj(change) && isStr(change['project']) && clean(change['project']) !== '' && isPosInt(change['number'])) line['change'] = { project: clean(change['project']), number: change['number'] };
+      else warnings.push('warning: journal: report change is not { project, number }, dropped');
+    }
+    const integration = input['integration'];
+    if (integration !== undefined && integration !== null) {
+      if (isObj(integration) && isStr(integration['old']) && isStr(integration['merge']) && REPORT_SHA.test(integration['old']) && REPORT_SHA.test(integration['merge'])) {
+        line['integration'] = { old: integration['old'], merge: integration['merge'] };
+      } else warnings.push('warning: journal: report integration is not { old, merge } (hexadecimal digits), dropped');
+    }
   }
   if (event === 'cleaned') {
     const branch = input['branch'];
@@ -447,52 +557,103 @@ export function closeBranches(artifacts, git) {
  * branchUnknown, verdict:{verdict, ts}|null, lastArtifactTs, lastStateTs }`. A missing fact (`undefined`) or one of
  * an unreadable shape refuses (`facts-unreadable`); `lastArtifactTs` and `lastStateTs` are `null` when there is
  * nothing (explicit), never `undefined`. Reasons: see `REASONS`.
+ *
+ * `mode` narrows what is judged (a stop deletes nothing in the two narrow modes, so an idle session passes there):
+ *   normal       everything above
+ *   work-pushed  the state, the worktrees and the branches only: clean and entirely pushed, whatever the plan, the change or the verdict
+ *   relieved     the state and the verdict only (a closable verdict newer than the activity): the successor is judged by `reliefReasons`
  */
-export function closeGuard(facts) {
+export function closeGuard(facts, { mode = 'normal' } = {}) {
   const reasons = new Set();
   const f = isObj(facts) ? facts : null;
   if (!f) return { ok: false, reasons: ['facts-unreadable'] };
   if (f['registered'] !== true) return { ok: false, reasons: ['not-registered'] };
+  if (!CLOSE_GUARD_MODES.includes(mode)) return { ok: false, reasons: ['facts-unreadable'] };
+  // The stop options (`work-pushed`, `relieved`) let an idle session through: it finished its turn and waits, and nothing is deleted.
+  const acting = mode === 'normal' ? ACTIVE_STATES : ['working', 'blocked'];
 
   if (!isStr(f['state']) || !STATES.includes(f['state']) || f['state'] === 'unknown') reasons.add('state-unreadable');
-  else if (ACTIVE_STATES.includes(f['state'])) reasons.add('session-active');
-  else if (!TERMINAL_STATES.has(f['state'])) reasons.add('state-unreadable');
+  else if (acting.includes(f['state'])) reasons.add('session-active');
+  else if (!TERMINAL_STATES.has(f['state']) && !(mode !== 'normal' && f['state'] === 'idle')) reasons.add('state-unreadable');
 
-  if (!isObj(f['plan']) || !isStr(f['plan']['status']) || f['plan']['status'] === '') reasons.add('facts-unreadable');
-  else if (f['plan']['status'] !== 'done') reasons.add('plan-not-done');
+  if (mode === 'normal') {
+    if (!isObj(f['plan']) || !isStr(f['plan']['status']) || f['plan']['status'] === '') reasons.add('facts-unreadable');
+    else if (f['plan']['status'] !== 'done') reasons.add('plan-not-done');
 
-  if (!Array.isArray(f['changes']) || f['changes'].some((c) => !isObj(c) || !isStr(c['state']))) reasons.add('facts-unreadable');
-  else {
-    for (const c of f['changes']) {
-      if (c['state'] === 'opened' || c['state'] === 'locked') reasons.add('change-open');
-      else if (c['state'] !== 'merged' && c['state'] !== 'closed') reasons.add('facts-unreadable');
+    if (!Array.isArray(f['changes']) || f['changes'].some((c) => !isObj(c) || !isStr(c['state']))) reasons.add('facts-unreadable');
+    else {
+      for (const c of f['changes']) {
+        if (c['state'] === 'opened' || c['state'] === 'locked') reasons.add('change-open');
+        else if (c['state'] !== 'merged' && c['state'] !== 'closed') reasons.add('facts-unreadable');
+      }
     }
   }
 
-  if (!Array.isArray(f['worktrees']) || f['worktrees'].some((w) => !isObj(w) || typeof w['clean'] !== 'boolean')) reasons.add('facts-unreadable');
-  else if (f['worktrees'].some((w) => w['clean'] === false)) reasons.add('worktree-dirty');
+  if (mode !== 'relieved') {
+    if (!Array.isArray(f['worktrees']) || f['worktrees'].some((w) => !isObj(w) || typeof w['clean'] !== 'boolean')) reasons.add('facts-unreadable');
+    else if (f['worktrees'].some((w) => w['clean'] === false)) reasons.add('worktree-dirty');
 
-  if (!Array.isArray(f['branches']) || f['branches'].some((b) => !isObj(b) || typeof b['pushed'] !== 'boolean')) reasons.add('facts-unreadable');
-  else if (f['branches'].some((b) => b['pushed'] === false)) reasons.add('unpushed-commits');
+    if (!Array.isArray(f['branches']) || f['branches'].some((b) => !isObj(b) || typeof b['pushed'] !== 'boolean')) reasons.add('facts-unreadable');
+    else if (f['branches'].some((b) => b['pushed'] === false)) reasons.add('unpushed-commits');
 
-  if (typeof f['branchUnknown'] !== 'boolean') reasons.add('facts-unreadable');
-  else if (f['branchUnknown']) reasons.add('unknown-branch');
-
-  for (const key of ['lastArtifactTs', 'lastStateTs']) {
-    if (f[key] === undefined || (f[key] !== null && !isTs(f[key]))) reasons.add('facts-unreadable');
+    if (typeof f['branchUnknown'] !== 'boolean') reasons.add('facts-unreadable');
+    else if (f['branchUnknown']) reasons.add('unknown-branch');
   }
 
-  const verdict = f['verdict'];
-  if (verdict === undefined || verdict === null) reasons.add('verdict-missing');
-  else if (!isObj(verdict) || !isTs(verdict['ts']) || !VERDICTS.includes(verdict['verdict'])) reasons.add('facts-unreadable');
-  else if (verdict['verdict'] === 'remaining') reasons.add('verdict-remaining');
-  else {
-    const verdictTime = Date.parse(verdict['ts']);
+  if (mode !== 'work-pushed') {
     for (const key of ['lastArtifactTs', 'lastStateTs']) {
-      if (isTs(f[key]) && Date.parse(f[key]) > verdictTime) reasons.add('verdict-stale');
+      if (f[key] === undefined || (f[key] !== null && !isTs(f[key]))) reasons.add('facts-unreadable');
+    }
+
+    const verdict = f['verdict'];
+    // A pushed verdict says that the work is pushed and a merge is pending: something remains, it is never the all-clear of a close.
+    if (verdict === undefined || verdict === null) reasons.add('verdict-missing');
+    else if (!isObj(verdict) || !isTs(verdict['ts']) || !VERDICTS.includes(verdict['verdict'])) reasons.add('facts-unreadable');
+    else if (verdict['verdict'] === 'remaining') reasons.add('verdict-remaining');
+    else if (verdict['verdict'] === 'pushed') reasons.add('verdict-remaining');
+    else {
+      const verdictTime = Date.parse(verdict['ts']);
+      for (const key of ['lastArtifactTs', 'lastStateTs']) {
+        if (isTs(f[key]) && Date.parse(f[key]) > verdictTime) reasons.add('verdict-stale');
+      }
     }
   }
   return { ok: reasons.size === 0, reasons: [...reasons] };
+}
+
+/** The modes of the close guard: the plain close, `--work-pushed` and `--relieved-by`. */
+const CLOSE_GUARD_MODES = Object.freeze(['normal', 'work-pushed', 'relieved']);
+
+/**
+ * The extra judgment of `close --relieved-by <next>`: the successor must be a registered open session that acts, other than the
+ * session itself, on the same plan. `sessions` are the sessions of the snapshot. Returns the reasons (`successor-not-found`,
+ * `session-ambiguous`, `self`, `plan-different`).
+ */
+export function reliefReasons({ session, next, sessions }) {
+  const current = isObj(session) ? session : {};
+  if (!isStr(next) || next === '') return ['successor-not-found'];
+  if (next === current['name']) return ['self'];
+  const found = (Array.isArray(sessions) ? sessions : []).filter((item) => isObj(item) && item['name'] === next && !item['unmanaged']
+    && ACTIVE_STATES.includes(item['state']) && item['sessionId'] !== current['sessionId']);
+  if (found.length === 0) return ['successor-not-found'];
+  if (found.length > 1) return ['session-ambiguous'];
+  return samePlan(current, found[0]) ? [] : ['plan-different'];
+}
+
+/** The plan of a session relative to its worktree (a plan outside it keeps its absolute path), with the repository. */
+const planKey = (session) => {
+  const plan = session['plan'];
+  if (!isAbsolutePath(plan)) return null;
+  const root = isAbsolutePath(session['worktree']) ? normalizePath(session['worktree']) : null;
+  const where = normalizePath(plan);
+  const relative = root !== null && where.startsWith(`${root}/`) ? where.slice(root.length + 1) : where;
+  return `${isStr(session['repo']) ? normalizePath(session['repo']) : ''}\u0000${relative}`;
+};
+
+/** Two sessions work on the same plan when the plan files are the same file of the same repository (a worktree of it may differ). */
+export function samePlan(a, b) {
+  const first = planKey(a);
+  return first !== null && first === planKey(b);
 }
 
 /** The latest valid instant of `candidates`, as an ISO string in UTC, or `null`. Invalid candidates are ignored. */
@@ -527,6 +688,9 @@ export function reasonAdvice(reason) {
     case 'cost-unreadable': return 'the cost of the session cannot be read (transcript missing or unreadable): run `task-cost <session id>`, then try again';
     case 'stop-failed': return 'the session did not stop in time: nothing was cleaned; check the session, then try again';
     case 'partial-cleanup': return 'the cleaning stopped half way: update the local base branch, then finish by hand with `git worktree remove` and `branch -d`';
+    case 'attribution-doubtful': return 'several worktrees or branches could belong to the session: designate them with `assign`, then try again';
+    case 'successor-not-found': return 'no registered open session has the name given to --relieved-by: run `list`, then name the session that took over';
+    case 'plan-different': return 'the successor works on another plan: a handover needs the same plan';
     default: return 'a fact of the guard is unreadable (git, forge or plan unreachable): try again, or stop the session by hand';
   }
 }

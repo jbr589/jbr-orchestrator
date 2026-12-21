@@ -4,9 +4,13 @@
 //
 //   node scripts/sessions.mjs launch --name N --plan P --worktree W --tier fast|standard|deep|apex --prompt-file F
 //                                    [--add-dir D]... [--permission-mode M] [--harness H] [--confirm] [--json]
+//   node scripts/sessions.mjs launch --proposal <id> --confirm [--json]
+//   node scripts/sessions.mjs propose <the options of launch, except --confirm>
+//   node scripts/sessions.mjs withdraw --proposal <id> [--json]
 //   node scripts/sessions.mjs list [--json] [--harness H]
 //   node scripts/sessions.mjs orchestrator [--json]  |  orchestrator --set --name N
-//   node scripts/sessions.mjs verdict --name N --closable | --remaining
+//   node scripts/sessions.mjs verdict --name N --closable | --remaining | --pushed
+//   node scripts/sessions.mjs assign --name N [--worktree W] [--branch B]
 //   node scripts/sessions.mjs report --file F [--json]
 //   node scripts/sessions.mjs reply --name N --file F [--json]
 //   node scripts/sessions.mjs write --name N --file F [--wait] [--json]
@@ -14,6 +18,10 @@
 //   node scripts/sessions.mjs questions [--all] [--json]
 //   node scripts/sessions.mjs status [--json]
 //   node scripts/sessions.mjs close <name> [--session-id S] [--check] [--json] [--base B] [--forge gh|glab|none]
+//                                           [--work-pushed | --relieved-by <next> | --force --reason <text>]
+//   node scripts/sessions.mjs close-batch [--confirm] [--json]
+//   node scripts/sessions.mjs forced-closures [--since <date>] [--json]
+//   node scripts/sessions.mjs fix --change <n> [--repo <path>] [--dry-run] [--json]
 //   node scripts/sessions.mjs close-and-clean <name> [--session-id S] [--confirm] [--json] [--base B] [--forge gh|glab|none]
 //   node scripts/sessions.mjs close-after-merge --change <n> [--repo <path>]
 //
@@ -32,7 +40,10 @@
 //             (`number.lock`, `number.high`): the registry folder never holds more than the journal and the hook entries
 //   orchestrator --set   appends an `orchestrator` line (the address that sessions report to); without
 //             --set it only reads that address
-//   verdict   appends a `verdict` line
+//   propose   freezes a launch (the prompt, the options) under `<state folder>/proposals/` and launches nothing; `launch --proposal`
+//             replays the guards of `launch` at the go and launches the frozen prompt; `withdraw` retires a pending proposal
+//   verdict   appends a `verdict` line (`closable`, `remaining` or `pushed`)
+//   assign    appends an `assigned` line: a worktree or a branch that `close` must judge with the session
 //   report    a session tells its launcher (else the orchestrator) that its work is done, blocked or in question: it reads a
 //             file of fixed English labels (`Verdict:`, `MR:`, `SHA:`, `Integration:`, `Open points:`, `Detail:`), appends a
 //             `report` line to the journal and one state line to the thread (`WAITING_CI`, `DONE`, `BLOCKED` or `QUESTION`),
@@ -55,6 +66,11 @@
 //   close     asks the guard; with --check it only answers and writes nothing; otherwise a refusal
 //             appends a `close-refused` line, and an accepted close stops the session (the conversation
 //             is kept, the worktree and the branches stay) and appends a `closed` line
+//             The options `--work-pushed`, `--relieved-by <next>` and `--force --reason <text>` stop the session with a narrower guard and
+//             delete nothing; the `closed` line then says how (`mode`) and what stays (`left`). `--force` lifts only `worktree-dirty`,
+//             `other-work-not-integrated` and `attribution-doubtful`, and writes a `close-forced` line first (read by `forced-closures`)
+//   close-batch   judges every open registered session with the guard of `close`; with --confirm it stops the closable ones
+//   fix       sends the red pipeline of a change back to the worktree that `close --work-pushed` left on its branch (a session with a brief)
 //   close-and-clean   a guard of its own (it asks for no verdict and no `done` plan, and lets an idle session
 //             through). It runs `git fetch origin` first, with or without --confirm: the one thing it writes
 //             without --confirm, remote refs. Without --confirm it then says what it would do and writes nothing
@@ -92,8 +108,11 @@
 // the adapter table for `reply`, `write` and `deliver`.
 
 import { spawnSync } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import {
+  appendFileSync, chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
+  statSync, writeFileSync, writeSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -108,18 +127,23 @@ import {
   LAUNCH_TIERS, PROMPT_MAX, STOP_WAIT_MS, addDirGuard, afterMergeChange, afterMergeDirtyPath, cleanGuard, closeBranches, closeCandidates, closeGuard, collectCommands, discoveryCommands,
   factsFromCollect, forgeFromRemote, hasProcessAncestor, isIntegrated, journalEvent, journalPath, judgeChanges, lastActiveStateTs, lastVerdict,
   latestTimestamp, orchestratorAddress, parentPid, parseJournal, parsePolicyOverlay, parseWorktreesPorcelain, permissionGuard, promptSuffix, readPolicy,
-  reasonAdvice, serializeLine, snapshot, stateChanges, validBranchName, validatePrompt,
+  reasonAdvice, reliefReasons, serializeLine, snapshot, splitForced, stateChanges, validBranchName, validatePrompt,
 } from './lib/sessions-core.mjs';
+import {
+  PROPOSAL_ID_RE, batchText, changeFacts, fixAdvice, fixBrief, fixName, forcedClosures, forcedLine, jobIdOf, judgeFix, keptWorktree, lastChangeEvent, lockIsStale,
+  mixedOptions, parseSince, proposalState, traceTail,
+} from './lib/lifecycle-core.mjs';
 import { deliveryRecipients, deliveryText, openTargets } from './lib/message-core.mjs';
 import { parseLines, questionList } from './lib/questions-core.mjs';
 import { parseReport, reportRecipient, reportSummary, subscriptionFor } from './lib/report-core.mjs';
+import { scrub } from './lib/scrub-core.mjs';
 import { parsePrices, taskCost } from './lib/task-cost-core.mjs';
 import { ID_RE as THREAD_ID_RE, ThreadRefusal, buildLine, reportKind } from './lib/thread-core.mjs';
 import { nextSessionNumber, orchestratorOf, resolveThreadSender, threadSessions } from './lib/thread-identity.mjs';
 import {
   appendDelivery, appendLine, deliveryState, numberDirectory, readHighMark, readPresence, readThread, threadPaths, withNumberLock, writeHighMark,
 } from './lib/thread-io.mjs';
-import { classifyHttp, readHttpResponse, validateChange } from './lib/forge-watch-core.mjs';
+import { classifyHttp, readEventLine, readHttpResponse, readJsonl, validateChange } from './lib/forge-watch-core.mjs';
 import { readRepositoryConfig } from './lib/forge-config-io.mjs';
 import { applyPlan, inspectTargets, readExclude, readToolSources } from './lib/provision-io.mjs';
 import {
@@ -142,9 +166,13 @@ const USAGE = `usage: node scripts/sessions.mjs <command> [options]
 
   launch --name N --plan P --worktree W --tier fast|standard|deep|apex --prompt-file F
          [--add-dir D]... [--permission-mode M] [--harness H] [--harness-option O]... [--confirm] [--json]
+  launch --proposal <id> --confirm [--json]
+  propose <the options of launch, except --confirm>
+  withdraw --proposal <id> [--json]
   list [--json] [--harness H]
   orchestrator [--json]  |  orchestrator --set --name N
-  verdict --name N --closable | --remaining
+  verdict --name N --closable | --remaining | --pushed
+  assign --name N [--worktree W] [--branch B]
   report --file F [--json]
   reply --name N --file F [--json]
   write --name N --file F [--wait] [--json]
@@ -156,6 +184,10 @@ const USAGE = `usage: node scripts/sessions.mjs <command> [options]
   resume [--name N | --all] [--confirm] [--json]
   attach
   close <name> [--session-id S] [--check] [--json] [--base B] [--forge gh|glab|none]
+        [--work-pushed | --relieved-by <next> | --force --reason <text>]
+  close-batch [--confirm] [--json]
+  forced-closures [--since <date>] [--json]
+  fix --change <n> [--repo <path>] [--dry-run] [--json]
   close-and-clean <name> [--session-id S] [--confirm] [--json] [--base B] [--forge gh|glab|none]
   close-after-merge --change <n> [--repo <path>]
 
@@ -861,12 +893,17 @@ function prepareProvision(ctx, adapter, worktree) {
   };
 }
 
-async function cmdLaunch(ctx, values) {
+/**
+ * Everything that `launch` decides before it writes or starts anything: the guards, the prompt, the model, the command, the name.
+ * `frozen` (`{ bytes }`) replaces the prompt file: a proposal launches the copy that it froze. Returns the facts of the launch, or
+ * `{ exit }` when the test overrides refuse it. Reads only; `propose` stops here, `launch` goes on with `runLaunch`.
+ */
+function prepareLaunch(ctx, values, { frozen = null } = {}) {
   const {
     name, plan, worktree: worktreeArg, tier, 'prompt-file': promptFile, 'add-dir': addDirsArg, 'permission-mode': modeArg, confirm, json,
     'harness-option': harnessOptions = [],
   } = values;
-  const missing = ['name', 'plan', 'worktree', 'tier', 'prompt-file'].filter((key) => !values[key]);
+  const missing = ['name', 'plan', 'worktree', 'tier', ...(frozen ? [] : ['prompt-file'])].filter((key) => !values[key]);
   if (missing.length > 0) throw new Usage(`launch: missing option(s): ${Array.from(missing, (key) => `--${key}`).join(', ')}`);
   if (!NAME_RE.test(name)) throw new Refusal('invalid-name', `a name is 1 to 64 characters of letters, digits, dot, dash and underscore, starting with a letter or a digit (${NAME_RE})`);
   const adapter = requireAdapter(values);
@@ -904,12 +941,16 @@ async function cmdLaunch(ctx, values) {
     throw new Refusal('invalid-plan', `--plan must be an existing .agent.md file inside the worktree (${plan})`);
   }
 
-  let text;
-  try {
-    text = readFileSync(resolve(promptFile), 'utf8');
-  } catch {
-    throw new Refusal('prompt-unreadable', `--prompt-file cannot be read (${promptFile})`);
+  let bytes;
+  if (frozen) bytes = frozen.bytes;
+  else {
+    try {
+      bytes = readFileSync(resolve(promptFile));
+    } catch {
+      throw new Refusal('prompt-unreadable', `--prompt-file cannot be read (${promptFile})`);
+    }
   }
+  const text = bytes.toString('utf8');
   if (text.trim() === '') throw new Refusal('prompt-empty', '--prompt-file is empty');
   const extra = ctx.config.extraPrompt ? `\n${ctx.config.extraPrompt}` : '';
   const suffix = adapter.promptSuffix ?? promptSuffix;
@@ -944,7 +985,7 @@ async function cmdLaunch(ctx, values) {
   if (confirm && ctx.overrideActive && !ctx.testMode) {
     err('Refused: a test override is set (MAGCC_SESSIONS_HARNESS_BIN or MAGCC_SESSIONS_SETTINGS) and MAGCC_SESSIONS_TEST=1 is not: nothing was launched or written.\n');
     err(display`The command that was prepared, to run by hand:\n${command}\n`);
-    return 1;
+    return { exit: 1 };
   }
 
   const entries = readJournal(ctx);
@@ -961,6 +1002,24 @@ async function cmdLaunch(ctx, values) {
   }
 
   const provisioning = prepareProvision(ctx, adapter, worktree);
+  return {
+    adapter, tmux, name, worktree, repo, planReal, bytes, tier, model, effort, mode, addDirs, harnessOptions, argv, sessionId, command, summary,
+    provisioning, permissionMode: modeArg,
+  };
+}
+
+async function cmdLaunch(ctx, values) {
+  if (values.proposal !== undefined) return cmdLaunchProposal(ctx, values);
+  const prepared = prepareLaunch(ctx, values);
+  if (prepared.exit !== undefined) return prepared.exit;
+  return runLaunch(ctx, values, prepared);
+}
+
+/** The second half of `launch`: prints the command, or (with --confirm) provisions, starts the session and records it. */
+async function runLaunch(ctx, values, prepared, { proposal } = {}) {
+  const { confirm, json } = values;
+  const { adapter, tmux, name, worktree, repo, planReal, argv, command, summary, provisioning } = prepared;
+  let { sessionId } = prepared;
   if (!confirm) {
     for (const line of [...(provisioning?.warnings ?? []).map((text) => `warning: ${text}`), ...(provisioning?.lines(false) ?? [])]) err(display`${line}\n`);
     if (json) printJson({ confirmed: false, ...summary, command });
@@ -974,7 +1033,7 @@ async function cmdLaunch(ctx, values) {
   }
 
   if (tmux || adapter.superviseTurn) {
-    const launched = { event: 'launched', harness: adapter.id, name, plan: planReal, repo, worktree, state: 'working' };
+    const launched = { event: 'launched', harness: adapter.id, name, plan: planReal, repo, worktree, state: 'working', proposal };
     const runner = tmux && makeRunner(ctx, tmux);
     runner?.prepareLaunch();
     if (adapter.superviseTurn) {
@@ -1001,7 +1060,7 @@ async function cmdLaunch(ctx, values) {
       Object.assign(launched, { ref: sessionId.slice(0, 8), sessionId });
       if (!appendEvent(ctx, launched) || !appendEvent(ctx, { event: 'window', name, sessionId, tmux: identity })) return 1;
     }
-    if (json) printJson({ confirmed: true, ...summary, ref: launched.ref, sessionId });
+    if (json) printJson({ confirmed: true, ...summary, ...(proposal ? { proposal } : {}), ref: launched.ref, sessionId });
     else out(display`Launched ${name} (${sessionId}). Follow it with "status --harness ${adapter.id}".\n`);
     return 0;
   }
@@ -1032,12 +1091,222 @@ async function cmdLaunch(ctx, values) {
     state: found?.['state'] ?? 'working',
     harness: adapter.id,
     launcherSessionId: ctx.launcherSessionId ?? undefined,
+    proposal,
   });
   if (!line) return 1;
   const shown = found?.['ref'] ?? ref;
-  if (json) printJson({ confirmed: true, ...summary, ref: shown ?? null, sessionId: found?.['sessionId'] ?? null, sessionNumber: line['sessionNumber'] });
+  if (json) printJson({ confirmed: true, ...summary, ...(proposal ? { proposal } : {}), ref: shown ?? null, sessionId: found?.['sessionId'] ?? null, sessionNumber: line['sessionNumber'] });
   else out(display`Launched ${name} (${shown ?? 'short id unknown'}). Follow it with "status"; close it with "close ${name}".\n`);
   return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// proposals: a launch that waits for a go
+//
+//   <state>/proposals/<id>.md     the exact bytes of the prompt file (0600; the folder is 0700)
+//   <state>/proposals/<id>.json   the record: what `launch` needs to replay its guards at the go
+//   <state>/proposals/<id>.lock   exists only while a launch or a withdrawal of the proposal runs (created O_EXCL)
+// The journal knows a proposal by one line only: `proposal-withdrawn`, or the `launched` line that carries its id.
+
+const proposalsDir = (ctx) => join(stateRoot({ ...process.env, HOME: ctx.home }), 'proposals');
+const proposalPath = (ctx, id, extension) => join(proposalsDir(ctx), `${id}.${extension}`);
+
+const REFUSED_PROPOSAL_STATE = { withdrawn: 'proposal-withdrawn', launched: 'proposal-launched' };
+
+function proposalId(value) {
+  if (typeof value !== 'string' || !PROPOSAL_ID_RE.test(value)) throw new Refusal('proposal-unknown', 'a proposal id is p-<8 hex>');
+  return value;
+}
+
+/** The record of a proposal, or the refusal `proposal-unknown`. */
+function readProposalRecord(ctx, id) {
+  let record;
+  try {
+    record = JSON.parse(readFileSync(proposalPath(ctx, id, 'json'), 'utf8'));
+  } catch {
+    throw new Refusal('proposal-unknown', `no proposal "${id}"`);
+  }
+  const fields = ['name', 'plan', 'worktree', 'tier', 'harness', 'promptSha256'];
+  if (!record || typeof record !== 'object' || record.id !== id || !fields.every((key) => typeof record[key] === 'string' && record[key] !== '')
+    || !NAME_RE.test(record.name) || !Number.isInteger(record.promptBytes) || !/^[0-9a-f]{64}$/.test(record.promptSha256)) {
+    throw new Refusal('proposal-unknown', `the record of proposal "${id}" is unreadable`);
+  }
+  return record;
+}
+
+/** The record of a proposal that is still waiting for a go: a withdrawn or a launched one is refused with its own code. */
+function requirePending(ctx, id) {
+  const record = readProposalRecord(ctx, id);
+  const state = proposalState(readJournal(ctx, { quiet: true }), id);
+  if (state !== 'pending') throw new Refusal(REFUSED_PROPOSAL_STATE[state], `proposal "${id}" is ${state}`);
+  return record;
+}
+
+/** Is the process named by a lock file alive? */
+function lockOwnerAlive(lock) {
+  try {
+    return probePid(JSON.parse(readFileSync(lock, 'utf8')).pid);
+  } catch {
+    return false;
+  }
+}
+
+/** Takes the lock of a proposal (O_EXCL, with the pid and the time written on the same descriptor); a lock that is held is `proposal-in-progress`. */
+function takeProposalLock(ctx, id) {
+  const lock = proposalPath(ctx, id, 'lock');
+  const held = new Refusal('proposal-in-progress', `proposal "${id}" is being launched or withdrawn`);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let fd;
+    try {
+      fd = openSync(lock, 'wx', 0o600);
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      let stale = false;
+      let judged;
+      try {
+        judged = readFileSync(lock, 'utf8');
+        stale = lockIsStale({ content: judged, mtimeMs: statSync(lock).mtimeMs, now: Date.now(), pidAlive: lockOwnerAlive(lock) });
+      } catch {
+        // The lock went away between the two calls: take it on the next round.
+        continue;
+      }
+      if (!stale) throw held;
+      // Taking over is atomic: the stale lock is renamed to a name that only this process uses, so that two takers never both remove
+      // "the" lock (the second would remove the fresh lock of the first). What was moved is checked: not the lock that was judged
+      // stale means that a launch took the lock in between, and that lock is given back.
+      const grave = `${lock}.${process.pid}.${randomBytes(4).toString('hex')}.stale`;
+      try {
+        renameSync(lock, grave);
+      } catch {
+        continue;
+      }
+      let moved = null;
+      try {
+        moved = readFileSync(grave, 'utf8');
+      } catch { /* Unreadable: not the stale lock. */ }
+      if (moved !== judged) {
+        try {
+          linkSync(grave, lock);
+        } catch { /* Someone holds the name again: the lock that was moved is gone with its launch, which has the lock it took. */ }
+        rmSync(grave, { force: true });
+        throw held;
+      }
+      rmSync(grave, { force: true });
+      continue;
+    }
+    try {
+      writeSync(fd, JSON.stringify({ pid: process.pid, ts: new Date().toISOString() }));
+    } catch (error) {
+      closeSync(fd);
+      rmSync(lock, { force: true });
+      throw error;
+    }
+    closeSync(fd);
+    return lock;
+  }
+  throw held;
+}
+
+/** The frozen prompt: read once, never through a link; its size and its digest must be those of the record. */
+function readFrozenCopy(ctx, id, record) {
+  let bytes;
+  try {
+    const fd = openSync(proposalPath(ctx, id, 'md'), constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      if (!fstatSync(fd).isFile()) throw new Error('not a file');
+      bytes = readFileSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    throw new Refusal('proposal-modified', `the copy of the prompt of "${id}" is missing or unreadable`);
+  }
+  if (bytes.length !== record.promptBytes || createHash('sha256').update(bytes).digest('hex') !== record.promptSha256) {
+    throw new Refusal('proposal-modified', `the copy of the prompt of "${id}" changed since the proposal`);
+  }
+  return bytes;
+}
+
+function cmdPropose(ctx, values) {
+  if (values.confirm) throw new Usage('propose: --confirm does not exist here (the go is a human gesture: launch --proposal <id> --confirm)');
+  if (values.proposal !== undefined) throw new Usage('propose: --proposal does not exist here');
+  const prepared = prepareLaunch(ctx, { ...values, confirm: undefined, json: undefined });
+  if (prepared.exit !== undefined) return prepared.exit;
+  const { name, planReal, worktree, tier, bytes, addDirs, harnessOptions, adapter, permissionMode, summary } = prepared;
+
+  const dir = proposalsDir(ctx);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const entries = readJournal(ctx, { quiet: true });
+  let id = null;
+  for (let attempt = 0; attempt < 16 && id === null; attempt++) {
+    const candidate = `p-${randomBytes(4).toString('hex')}`;
+    if (entries.some((line) => line['proposal'] === candidate)) continue;
+    try {
+      writeFileSync(proposalPath(ctx, candidate, 'md'), bytes, { flag: 'wx', mode: 0o600 });
+      id = candidate;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+  }
+  if (id === null) throw new Error('no free proposal id');
+  const sha = createHash('sha256').update(bytes).digest('hex');
+  const record = {
+    schema: 1, id, ts: new Date().toISOString(), name, plan: planReal, worktree, tier, harness: adapter.id, addDirs, harnessOptions,
+    permissionMode: permissionMode ?? null, promptSha256: sha, promptBytes: bytes.length, proposedBy: ctx.launcherSessionId ?? null,
+  };
+  try {
+    writeFileSync(proposalPath(ctx, id, 'json'), `${JSON.stringify(record, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    rmSync(proposalPath(ctx, id, 'md'), { force: true });
+    throw error;
+  }
+  if (values.json) printJson({ proposal: id, ...summary, promptSha256: sha, promptBytes: bytes.length });
+  else {
+    out(display`Proposal ${id} recorded (nothing was launched): ${name}.\n`);
+    out(display`The go is a human gesture: launch --proposal ${id} --confirm. To retire it: withdraw --proposal ${id}.\n`);
+  }
+  return 0;
+}
+
+async function cmdLaunchProposal(ctx, values) {
+  const mixed = mixedOptions(values);
+  if (mixed.length > 0) throw new Refusal('mixed-options', `--proposal cannot be combined with ${Array.from(mixed, (key) => `--${key}`).join(', ')}`);
+  if (!values.confirm) throw new Usage('launch --proposal <id> needs --confirm (the go is a human gesture)');
+  const id = proposalId(values.proposal);
+  requirePending(ctx, id);
+  const lock = takeProposalLock(ctx, id);
+  try {
+    const record = requirePending(ctx, id); // read again under the lock
+    const bytes = readFrozenCopy(ctx, id, record);
+    ctx.harnessId = record.harness;
+    const frozen = {
+      name: record.name, plan: record.plan, worktree: record.worktree, tier: record.tier, harness: record.harness, confirm: true, json: values.json,
+      'add-dir': Array.isArray(record.addDirs) ? record.addDirs : [], 'harness-option': Array.isArray(record.harnessOptions) ? record.harnessOptions : [],
+      ...(typeof record.permissionMode === 'string' ? { 'permission-mode': record.permissionMode } : {}),
+    };
+    const prepared = prepareLaunch(ctx, frozen, { frozen: { bytes } });
+    if (prepared.exit !== undefined) return prepared.exit;
+    return await runLaunch(ctx, frozen, prepared, { proposal: id });
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+function cmdWithdraw(ctx, values) {
+  if (values.proposal === undefined) throw new Usage('withdraw: --proposal <id> is required');
+  const id = proposalId(values.proposal);
+  requirePending(ctx, id);
+  const lock = takeProposalLock(ctx, id); // serialises with `launch --proposal`: a proposal that a launch holds is not withdrawn
+  try {
+    const record = requirePending(ctx, id);
+    if (!appendEvent(ctx, { event: 'proposal-withdrawn', name: record.name, proposal: id })) return 1;
+    if (values.json) printJson({ ok: true, proposal: id, name: record.name });
+    else out(display`Proposal ${id} withdrawn (${record.name}).\n`);
+    return 0;
+  } finally {
+    rmSync(lock, { force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1207,15 +1476,23 @@ function cmdOrchestrator(ctx, values) {
 }
 
 function cmdVerdict(ctx, values) {
-  const { name, closable, remaining } = values;
+  const { name, closable, remaining, pushed } = values;
   if (!name) throw new Usage('verdict: --name is required');
-  if (Boolean(closable) === Boolean(remaining)) throw new Usage('verdict: exactly one of --closable and --remaining is required');
-  const { snap } = photograph(ctx, adapterOf(values), { record: false });
+  if ([closable, remaining, pushed].filter(Boolean).length !== 1) throw new Usage('verdict: exactly one of --closable, --remaining and --pushed is required');
+  const verdict = closable ? 'closable' : remaining ? 'remaining' : 'pushed';
+  const { snap, entries, live } = photograph(ctx, adapterOf(values), { record: false });
   const registered = snap.sessions.filter((session) => session['name'] === name && !session['unmanaged']);
   if (registered.length === 0) throw new Refusal('not-registered', `"${name}" is not a session that the tool launched`);
   const target = registered.filter((session) => session['state'] !== 'closed').pop() ?? registered[registered.length - 1];
+  // A session that is acting when it records its verdict gets that fact written first: a `working` or `blocked` state line that is newer
+  // than a verdict then means work done after it (the monitor closes nothing for such a session), never a change noticed late.
+  if (live.readable) {
+    for (const change of stateChanges(entries, snap)) {
+      if (change['sessionId'] === target['sessionId'] && ['working', 'blocked'].includes(change['state'])) appendEvent(ctx, { event: 'state', ...change });
+    }
+  }
   const line = appendEvent(ctx, {
-    event: 'verdict', name: target['name'], ref: target['ref'] ?? undefined, sessionId: target['sessionId'] ?? undefined, verdict: closable ? 'closable' : 'remaining',
+    event: 'verdict', name: target['name'], ref: target['ref'] ?? undefined, sessionId: target['sessionId'] ?? undefined, verdict,
   });
   if (!line) return 1;
   out(display`Verdict recorded: ${line['verdict']} (${target['name']}).\n`);
@@ -1289,76 +1566,76 @@ function requireBaseRef(ctx, repo, chosen) {
   }
 }
 
-function cmdClose(ctx, values, positionals) {
-  const { 'session-id': sessionIdArg, check, json, base: baseFlag, forge: forgeFlag } = values;
-  if (positionals.length !== 1) throw new Usage('close: exactly one session name is required');
-  const [name] = positionals;
-  if (forgeFlag !== undefined && !FORGES.includes(forgeFlag)) throw new Usage(`close: --forge is one of ${FORGES.join('|')}`);
-  requireBaseFlag('close', baseFlag);
-  const adapter = requireAdapter(values);
-  if (ctx.config.runner === 'tmux') requireTmux(ctx);
-  if (!check && ctx.overrideActive && !ctx.testMode) {
-    err('Refused: a test override is set (MAGCC_SESSIONS_HARNESS_BIN or MAGCC_SESSIONS_SETTINGS) and MAGCC_SESSIONS_TEST=1 is not: nothing was stopped or written.\n');
-    return 1;
+/**
+ * The options of `close` that say HOW the session is stopped: the plain guard, `--work-pushed`, `--relieved-by <next>` or `--force --reason`.
+ * Usage errors only; nothing is read.
+ */
+function closeMode(ctx, values) {
+  const { 'work-pushed': workPushed, 'relieved-by': relievedBy, force, reason } = values;
+  if ([workPushed === true, relievedBy !== undefined, force === true].filter(Boolean).length > 1) {
+    throw new Usage('close: --force, --work-pushed and --relieved-by exclude one another');
   }
+  if (force === true && (reason === undefined || reason.trim() === '')) throw new Usage('close: --force needs --reason <text> (why the refusal is lifted)');
+  if (reason !== undefined && force !== true) throw new Usage('close: --reason needs --force');
+  if (relievedBy !== undefined && !NAME_RE.test(relievedBy)) throw new Usage('close: --relieved-by needs the name of the session that takes over');
+  if (workPushed === true) return { mode: 'work-pushed' };
+  if (relievedBy !== undefined) return { mode: 'relieved', next: relievedBy };
+  if (force === true) return { mode: 'normal', force: true, reason: scrub(reason, { homeDir: ctx.home }).trim() };
+  return { mode: 'normal' };
+}
 
-  const { snap, entries, hookEntries } = photograph(ctx, adapter, { record: !check });
-  const registered = snap.sessions.filter((session) => session['name'] === name && !session['unmanaged']);
-  const refuse = (reasons, session) => refuseClose(ctx, { name, session, reasons, check, json });
-
-  let session;
-  if (sessionIdArg !== undefined) {
-    session = registered.find((item) => item['sessionId'] === sessionIdArg);
-    if (!session) throw new Refusal('ambiguous-target', `--session-id matches no registered session named "${name}"`);
-  } else {
-    if (registered.length === 0) return refuse(['not-registered'], null);
-    const open = registered.filter((item) => item['state'] !== 'closed');
-    if (open.length > 1) throw new Refusal('name-ambiguous', `several registered sessions are named "${name}": designate one with --session-id`);
-    session = open[0] ?? registered[registered.length - 1];
-  }
-  if (session['state'] === 'closed') {
-    if (check) throw new Refusal('already-closed', `"${name}" is already closed: nothing to check`);
-    out(display`"${name}" is already closed.\n`);
-    return 0;
-  }
-
+/**
+ * Collects the facts of a close and judges them with the guard of the mode. Returns `{ reasons, kept, isLocal }`: the reasons that
+ * refuse (empty = go), what a stop would leave in place (`kept`, `null` when the facts were not read), and whether the remote is local.
+ * Reads only (`git fetch` aside). A refusal that is not a reason (the base or the forge flag is wrong) is thrown.
+ */
+function judgeClose(ctx, { session, snap, entries, hookEntries, baseFlag, forgeFlag, mode = 'normal', next }) {
+  const unreadable = (reasons = ['facts-unreadable']) => ({ reasons, kept: null, isLocal: false });
   const { repo, worktree: launchPath, plan: planPath, artifacts } = session;
   const hookEntry = hookEntries.find((entry) => entry['sessionId'] === session['sessionId']);
-  if (!repo || !launchPath || !session['launchedAt'] || hookEntry?.artifactsIncomplete === true) {
-    return refuse(['facts-unreadable'], session);
-  }
+  if (!repo || !launchPath || !session['launchedAt'] || hookEntry?.artifactsIncomplete === true) return unreadable();
 
   const chosenBase = closeBase(baseFlag, repo);
   const { base } = chosenBase;
-  if (!validBranchName(base)) return refuse(['facts-unreadable'], session);
+  if (!validBranchName(base)) return unreadable();
   const remote = git(ctx, ['-C', repo, 'config', '--get', 'remote.origin.url']);
   const deduced = remote.code === 0 ? forgeFromRemote(remote.out.trim()) : null;
   const isLocal = deduced !== null && deduced['forge'] === 'local';
   if (forgeFlag === 'none' && !isLocal) {
     throw new Refusal('forge-none-needs-local-remote', '--forge none is only allowed when the remote is local (a path or a file URL): a forge must be asked for the merge requests');
   }
-  if (deduced === null) return refuse(['facts-unreadable'], session);
+  if (deduced === null) return unreadable();
   if ((forgeFlag === 'gh' || forgeFlag === 'glab') && deduced['forge'] !== forgeFlag) {
     throw new Refusal('forge-mismatch', `--forge ${forgeFlag} does not match the remote of the repository (${deduced['forge']})`);
   }
 
+  // What `assign` recorded for the session counts as its own: the worktrees and the branches are judged with the rest.
+  const assigned = entries.filter((line) => line['event'] === 'assigned' && line['sessionId'] === session['sessionId']);
+  const allArtifacts = [
+    ...(artifacts ?? []),
+    ...assigned.filter((line) => line['branch']).map((line) => ({ type: 'branch', ref: line['branch'] })),
+  ];
+
   // Worktrees and branches to check: what the hooks saw AND what git sees (artifacts alone are not enough).
   const worktrees = repoWorktrees(ctx, repo);
   const refs = execute(ctx, discoveryCommands({ repo }).find((command) => command['key'] === 'refs')['argv']);
-  if (worktrees === null || worktrees.length === 0 || refs.code !== 0) return refuse(['facts-unreadable'], session);
+  if (worktrees === null || worktrees.length === 0 || refs.code !== 0) return unreadable();
   const launchWorktree = realOrRaw(launchPath);
   const candidates = closeCandidates({
     launchWorktree,
-    artifactWorktrees: Array.from((artifacts ?? []).filter((item) => item['type'] === 'worktree'), (item) => realOrRaw(item['ref'])),
+    artifactWorktrees: [
+      ...Array.from(allArtifacts.filter((item) => item['type'] === 'worktree'), (item) => realOrRaw(item['ref'])),
+      ...assigned.filter((line) => line['worktree']).map((line) => realOrRaw(line['worktree'])),
+    ],
     hookCwd: typeof hookEntry?.['cwd'] === 'string' ? realOrRaw(hookEntry['cwd']) : null,
     worktrees: Array.from(worktrees, ({ path, branch }) => ({ path, branch, born: birthOf(path) })),
     mainWorktree: worktrees[0]['path'],
     launchedAt: session['launchedAt'],
     refs: refs.out,
   });
-  if (!candidates.ok) return refuse(candidates.reasons, session);
+  if (!candidates.ok) return unreadable(candidates.reasons);
   const current = worktrees.find((item) => item['path'] === launchWorktree)?.['branch'] ?? null;
-  const branches = closeBranches(artifacts, { current, branches: candidates.branches });
+  const branches = closeBranches(allArtifacts, { current, branches: candidates.branches });
 
   let planRel = null;
   if (planPath) {
@@ -1366,18 +1643,19 @@ function cmdClose(ctx, values, positionals) {
     if (root) planRel = relative(root, planPath).split(sep).join('/');
   }
 
+  const present = candidates.worktrees.filter((path) => worktrees.some((item) => item['path'] === path));
   let commands;
   try {
     commands = collectCommands({
       repo,
       forge: deduced,
       base,
-      worktrees: Array.from(candidates.worktrees.filter((path) => worktrees.some((item) => item['path'] === path)), (path) => ({ path })),
+      worktrees: Array.from(present, (path) => ({ path })),
       branches: Array.from(branches.branches, (branch) => ({ name: branch })),
       planPath: planRel,
     });
   } catch {
-    return refuse(['facts-unreadable'], session);
+    return unreadable();
   }
   const outputs = {};
   for (const { key, argv } of commands) outputs[key] = execute(ctx, argv, { timeoutMs: 120_000 });
@@ -1395,36 +1673,231 @@ function cmdClose(ctx, values, positionals) {
     verdict: lastVerdict(entries, session),
     lastArtifactTs: latestTimestamp([...Array.from(artifacts ?? [], (item) => item['at']), facts.lastCommitTs]),
     lastStateTs: lastActiveStateTs(entries, session),
-  });
-  if (!guard.ok) return refuse(guard.reasons, session);
+  }, { mode });
+  const reasons = [...guard.reasons];
+  if (mode === 'relieved') for (const reason of reliefReasons({ session, next, sessions: snap.sessions })) if (!reasons.includes(reason)) reasons.push(reason);
 
-  const note = isLocal ? 'Note: no forge was asked for merge requests (local remote).\n' : '';
-  if (check) {
-    if (json) printJson({ closable: true, reasons: [] });
-    else out(display`"${name}" can be closed.\n` + note);
-    return 0;
-  }
+  const head = git(ctx, ['-C', launchWorktree, 'rev-parse', 'HEAD']);
+  const kept = {
+    worktree: launchWorktree,
+    branch: current,
+    sha: head.code === 0 && /^[0-9a-f]{40}$/.test(head.out.trim()) ? head.out.trim() : null,
+    left: [
+      ...Array.from(present, (target) => ({ type: 'worktree', target })),
+      ...Array.from(branches.branches, (target) => ({ type: 'branch', target })),
+    ],
+  };
+  return { reasons, kept, isLocal };
+}
 
+/**
+ * Does this command run inside the session that is about to be stopped, or inside a process that this session holds? A session never
+ * stops itself. `[]` when not, `['self']` when so, `['facts-unreadable']` when the chain of parent processes cannot be read.
+ */
+function selfReasons(ctx, adapter, session) {
+  const caller = adapter.callerSessionId?.(process.env);
+  if (caller && session['sessionId'] === caller) return ['self'];
+  if (!session['pid']) return [];
+  const holds = hasProcessAncestor(session['pid'], ctx.selfPid, (pid) => parentPid(readProcStat(ctx, pid)));
+  if (holds === true) return ['self'];
+  return holds === null ? ['facts-unreadable'] : [];
+}
+
+/** Stops the session in its window, or through the harness. `{}` when it is stopped; `{ reasons }` or `{ failed }` (a message) when not. */
+function stopSession(ctx, adapter, session, entries) {
   const identity = lastWindow(entries, session);
   if (identity) {
     const runner = makeRunner(ctx, requireTmux(ctx));
-    if (!exitTmuxSession(ctx, adapter, session, runner, identity)) return refuse(['stop-failed'], session);
-  } else {
-    let stop;
-    try {
-      stop = adapter.stopArgv(session['ref']);
-    } catch {
-      return refuse(['facts-unreadable'], session);
-    }
-    const stopped = execute(ctx, stop, { timeoutMs: 60_000, harness: true });
-    if (stopped.code !== 0) {
-      err(display`Stop failed (exit ${stopped.code}): ${(stopped.err || stopped.out).trim().split('\n')[0]}\n`);
-      return 1;
-    }
+    return exitTmuxSession(ctx, adapter, session, runner, identity) ? {} : { reasons: ['stop-failed'] };
   }
-  if (!appendEvent(ctx, { event: 'closed', name: session['name'], ref: session['ref'], sessionId: session['sessionId'] ?? undefined, state: 'closed' })) return 1;
+  let stop;
+  try {
+    stop = adapter.stopArgv(session['ref']);
+  } catch {
+    return { reasons: ['facts-unreadable'] };
+  }
+  const stopped = execute(ctx, stop, { timeoutMs: 60_000, harness: true });
+  if (stopped.code !== 0) return { failed: display`Stop failed (exit ${stopped.code}): ${(stopped.err || stopped.out).trim().split('\n')[0]}\n` };
+  return {};
+}
+
+/** The session of a close: the one that `--session-id` names, else the only open one of that name, else the last one. */
+function closeTarget(registered, name, sessionIdArg) {
+  if (sessionIdArg !== undefined) {
+    const found = registered.find((item) => item['sessionId'] === sessionIdArg);
+    if (!found) throw new Refusal('ambiguous-target', `--session-id matches no registered session named "${name}"`);
+    return found;
+  }
+  if (registered.length === 0) return null;
+  const open = registered.filter((item) => item['state'] !== 'closed');
+  if (open.length > 1) throw new Refusal('name-ambiguous', `several registered sessions are named "${name}": designate one with --session-id`);
+  return open[0] ?? registered[registered.length - 1];
+}
+
+/** The fields of a `closed` line for a mode (the plain close keeps the historical line). */
+function closedFields(session, { mode, next, forced }, kept) {
+  const base = { event: 'closed', name: session['name'], ref: session['ref'], sessionId: session['sessionId'] ?? undefined, state: 'closed' };
+  const stopMode = mode === 'work-pushed' ? 'work-pushed' : mode === 'relieved' ? 'relieved' : forced ? 'forced' : null;
+  if (stopMode === null || kept === null) return base;
+  return {
+    ...base, mode: stopMode, relievedBy: mode === 'relieved' ? next : undefined, branch: kept.branch ?? undefined, sha: kept.sha ?? undefined, left: kept.left,
+  };
+}
+
+function cmdClose(ctx, values, positionals) {
+  const { 'session-id': sessionIdArg, check, json, base: baseFlag, forge: forgeFlag } = values;
+  if (positionals.length !== 1) throw new Usage('close: exactly one session name is required');
+  const [name] = positionals;
+  if (forgeFlag !== undefined && !FORGES.includes(forgeFlag)) throw new Usage(`close: --forge is one of ${FORGES.join('|')}`);
+  requireBaseFlag('close', baseFlag);
+  const how = closeMode(ctx, values);
+  const adapter = requireAdapter(values);
+  if (ctx.config.runner === 'tmux') requireTmux(ctx);
+  if (!check && ctx.overrideActive && !ctx.testMode) {
+    err('Refused: a test override is set (MAGCC_SESSIONS_HARNESS_BIN or MAGCC_SESSIONS_SETTINGS) and MAGCC_SESSIONS_TEST=1 is not: nothing was stopped or written.\n');
+    return 1;
+  }
+
+  const { snap, entries, hookEntries } = photograph(ctx, adapter, { record: !check });
+  const registered = snap.sessions.filter((session) => session['name'] === name && !session['unmanaged']);
+  const refuse = (reasons, session) => refuseClose(ctx, { name, session, reasons, check, json });
+
+  const session = closeTarget(registered, name, sessionIdArg);
+  if (session === null) return refuse(['not-registered'], null);
+  if (session['state'] === 'closed') {
+    if (check) throw new Refusal('already-closed', `"${name}" is already closed: nothing to check`);
+    out(display`"${name}" is already closed.\n`);
+    return 0;
+  }
+
+  const itself = selfReasons(ctx, adapter, session);
+  if (itself.length > 0) return refuse(itself, session);
+  const judged = judgeClose(ctx, { session, snap, entries, hookEntries, baseFlag, forgeFlag, mode: how.mode, next: how.next });
+  // `--force` lifts the three judgment calls of its table; what is left still refuses.
+  const { lifted, remaining } = how.force ? splitForced(judged.reasons) : { lifted: [], remaining: judged.reasons };
+  if (remaining.length > 0) return refuse(remaining, session);
+
+  const note = judged.isLocal ? 'Note: no forge was asked for merge requests (local remote).\n' : '';
+  if (check) {
+    // With --force the check says which refusals the force would lift (`lifted`), so that the audit line it would write is no surprise.
+    if (json) printJson({ closable: true, reasons: [], ...(lifted.length > 0 ? { lifted } : {}) });
+    else out(display`"${name}" can be closed${lifted.length > 0 ? ` (--force lifts: ${lifted.join(', ')})` : ''}.\n` + note);
+    return 0;
+  }
+
+  const stop = stopSession(ctx, adapter, session, entries);
+  if (stop.reasons) return refuse(stop.reasons, session);
+  if (stop.failed) {
+    err(stop.failed);
+    return 1;
+  }
+  // The audit line of a forced close comes before the closure: a reader that finds the closure finds why the guard was lifted.
+  if (lifted.length > 0 && !appendEvent(ctx, {
+    event: 'close-forced', name: session['name'], ref: session['ref'] ?? undefined, sessionId: session['sessionId'] ?? undefined, lifted, reason: how.reason,
+  })) return 1;
+  if (!appendEvent(ctx, closedFields(session, { ...how, forced: lifted.length > 0 }, judged.kept))) return 1;
   if (json) printJson({ ok: true, reasons: [] });
-  else out(display`Closed "${name}" (the conversation is kept).\n` + note);
+  else if (how.mode === 'normal' && lifted.length === 0) out(display`Closed "${name}" (the conversation is kept).\n` + note);
+  else out(display`Stopped "${name}" (${how.mode === 'normal' ? `forced: ${lifted.join(', ')} lifted` : how.mode}; nothing was deleted: worktree, branch and conversation stay).\n` + note);
+  return 0;
+}
+
+/** Every open session that the tool launched, judged with the guard of `close`; with `--confirm` the closable ones are stopped. */
+function cmdCloseBatch(ctx, values) {
+  const { confirm, json } = values;
+  const adapter = requireAdapter(values);
+  if (ctx.config.runner === 'tmux') requireTmux(ctx);
+  if (confirm && ctx.overrideActive && !ctx.testMode) {
+    err('Refused: a test override is set (MAGCC_SESSIONS_HARNESS_BIN or MAGCC_SESSIONS_SETTINGS) and MAGCC_SESSIONS_TEST=1 is not: nothing was stopped or written.\n');
+    return 1;
+  }
+  const { snap, entries, hookEntries } = photograph(ctx, adapter, { record: confirm === true });
+  const { orchestrator } = snap;
+  const candidates = snap.sessions.filter((session) => !session['unmanaged'] && session['launchedAt'] && session['state'] !== 'closed'
+    && !(orchestrator && (session['name'] === orchestrator['name'] || (session['sessionId'] && session['sessionId'] === orchestrator['sessionId']))));
+
+  const closable = [];
+  const refused = [];
+  for (const session of candidates) {
+    const item = { name: session['name'], sessionId: session['sessionId'] ?? null };
+    let reasons;
+    try {
+      // A session never stops itself, nor the session that holds this very command.
+      reasons = selfReasons(ctx, adapter, session);
+      if (reasons.length === 0) reasons = judgeClose(ctx, { session, snap, entries, hookEntries }).reasons;
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      reasons = ['facts-unreadable'];
+    }
+    if (reasons.length > 0) {
+      refused.push({ ...item, reasons });
+      continue;
+    }
+    if (!confirm) {
+      closable.push(item);
+      continue;
+    }
+    const stop = stopSession(ctx, adapter, session, entries);
+    if (stop.failed) err(stop.failed);
+    if (stop.reasons || stop.failed) {
+      refused.push({ ...item, reasons: stop.reasons ?? ['stop-failed'] });
+      continue;
+    }
+    if (!appendEvent(ctx, closedFields(session, { mode: 'normal' }, null))) return 1;
+    closable.push(item);
+  }
+  const result = confirm ? { confirmed: true, closed: closable, refused } : { confirmed: false, closable, refused };
+  if (json) printJson(result);
+  else out(`${batchText({ confirmed: confirm === true, closable, refused })}\n`);
+  return confirm && refused.length > 0 ? 1 : 0;
+}
+
+/** `forced-closures [--since <date>]`: the closures that `close --force` made, oldest first. Read only. */
+function cmdForcedClosures(ctx, values) {
+  const { since, json } = values;
+  let sinceMs = null;
+  if (since !== undefined) {
+    sinceMs = parseSince(since);
+    if (sinceMs === null) throw new Usage('forced-closures: --since needs a date (YYYY-MM-DD, or a full ISO instant with its zone)');
+  }
+  const found = forcedClosures(readJournal(ctx), { sinceMs });
+  if (json) printJson({ forcedClosures: found });
+  else if (found.length === 0) out('No forced closure.\n');
+  else out(`${found.map((item) => display`${forcedLine(item)}`).join('\n')}\n`);
+  return 0;
+}
+
+/** `assign --name N [--worktree W] [--branch B]`: tells the tool that a worktree or a branch belongs to a session, so that `close` judges it too. */
+function cmdAssign(ctx, values) {
+  const { name, worktree: worktreeArg, branch } = values;
+  if (!name) throw new Usage('assign: --name is required');
+  if (worktreeArg === undefined && branch === undefined) throw new Usage('assign: at least one of --worktree and --branch is required');
+  if (branch !== undefined && !validBranchName(branch)) throw new Usage('assign: --branch is not a valid branch name');
+  const { snap } = photograph(ctx, adapterOf(values), { record: false });
+  const registered = snap.sessions.filter((session) => session['name'] === name && !session['unmanaged']);
+  if (registered.length === 0) throw new Refusal('not-registered', `"${name}" is not a session that the tool launched`);
+  const open = registered.filter((session) => session['state'] !== 'closed');
+  if (open.length > 1) throw new Refusal('name-ambiguous', `several registered sessions are named "${name}"`);
+  const target = open[0] ?? registered[registered.length - 1];
+
+  let repo = null;
+  let worktree;
+  if (worktreeArg !== undefined) {
+    const resolved = resolveWorktree(ctx, worktreeArg);
+    worktree = resolved.worktree;
+    repo = resolved.repo;
+    if (target['repo'] && realOrRaw(target['repo']) !== repo) throw new Refusal('worktree-other-repository', `${worktree} is not a worktree of the repository of "${name}"`);
+  }
+  if (branch !== undefined) {
+    const home = repo ?? (target['repo'] ? realOrRaw(target['repo']) : null);
+    if (home === null) throw new Refusal('repository-unknown', `the repository of "${name}" is unknown: give --worktree`);
+    if (git(ctx, ['-C', home, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).code !== 0) throw new Refusal('branch-unknown', `no local branch "${branch}" in the repository of "${name}"`);
+  }
+  const line = appendEvent(ctx, {
+    event: 'assigned', name: target['name'], ref: target['ref'] ?? undefined, sessionId: target['sessionId'] ?? undefined, worktree, branch,
+  });
+  if (!line) return 1;
+  out(display`Assigned to "${name}": ${[worktree, branch].filter(Boolean).join(' ')}.\n`);
   return 0;
 }
 
@@ -1882,7 +2355,8 @@ function cmdReport(ctx, values) {
   appendLine(threadPaths(process.env), record, { env: process.env });
   const line = appendEvent(ctx, {
     event: 'report', name: sender.name, ref: registered?.ref ?? undefined, sessionId: sender.session_id, to: recipient.name,
-    summary: reportSummary(report), detail: report.detail ?? undefined,
+    summary: reportSummary(report), detail: report.detail ?? undefined, verdict: report.verdict, change: change ?? undefined, sha: report.sha ?? undefined,
+    integration: report.integration ?? undefined,
   });
   if (!line) warn('the report event was not recorded in the journal');
   if (subscription?.subscribe) subscribeOrchestrator(ctx, subscription.subscribe, orchestratorOf(entries).current.name);
@@ -2096,6 +2570,104 @@ function cmdQuestions(ctx, values) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// fix: a red pipeline goes back to the worktree that `close --work-pushed` left in place
+
+/** The last event of a change in the stream of the forge watcher (`<state>/forge-watch/events.jsonl`); `null` when there is none. */
+function readLastChangeEvent(ctx, project, change) {
+  let text;
+  try {
+    text = readFileSync(join(stateRoot({ ...process.env, HOME: ctx.home }), 'forge-watch', 'events.jsonl'), 'utf8');
+  } catch {
+    return null;
+  }
+  return lastChangeEvent(readJsonl(text, readEventLine).values, project, change);
+}
+
+async function cmdFix(ctx, values) {
+  const { change: changeArg, repo: repoArg, 'dry-run': dryRun, json } = values;
+  if (changeArg === undefined) throw new Usage('fix: --change <n> is required');
+  if (!/^[1-9]\d*$/.test(changeArg) || !validateChange(Number(changeArg))) throw new Usage('fix: --change needs a positive integer');
+  const change = Number(changeArg);
+  const adapter = requireAdapter(values);
+
+  const common = git(ctx, ['-C', resolve(repoArg ?? process.cwd()), 'rev-parse', '--path-format=absolute', '--git-common-dir']);
+  const commonDir = common.out.trim();
+  if (common.code !== 0 || !isAbsolute(commonDir) || basename(commonDir) !== '.git') throw new Refusal('repository-unreadable', 'the repository cannot be read');
+  const repo = realOrRaw(dirname(commonDir));
+  const origin = git(ctx, ['-C', repo, 'config', '--get', 'remote.origin.url']);
+  const forge = origin.code === 0 ? forgeFromRemote(origin.out.trim()) : null;
+  if (!forge || (forge.forge !== 'glab' && forge.forge !== 'gh')) throw new Refusal('forge-unreadable', 'the remote of the repository is not a forge that the tool can ask');
+  const host = forge.forge === 'glab' ? forge.host : ['github', 'com'].join('.');
+  const project = forge.forge === 'glab' ? forge.path : `${forge.owner}/${forge.repo}`;
+  const read = execute(ctx, (forge.forge === 'glab' ? gitlabChangeArgv : githubChangeArgv)({ host, project, change }));
+  const response = readHttpResponse(read.out);
+  const facts = classifyHttp({ code: read.code, response }).kind === 'ok' ? changeFacts(forge.forge, response.body) : null;
+
+  const { snap, entries } = photograph(ctx, adapter, { record: false });
+  const kept = facts && facts.branch !== '' ? keptWorktree(entries, facts.branch) : null;
+  let worktree = null;
+  let occupied = false;
+  if (kept) {
+    const listed = repoWorktrees(ctx, repo)?.some((item) => item.path === realOrRaw(kept.worktree)) ?? false;
+    const exists = listed && isAbsolute(kept.worktree) && statSync(kept.worktree, { throwIfNoEntry: false })?.isDirectory() === true;
+    worktree = { exists };
+    if (exists) {
+      const inside = (...args) => git(ctx, ['-C', kept.worktree, '--no-optional-locks', ...args]);
+      const branch = inside('branch', '--show-current');
+      const head = inside('rev-parse', '--verify', 'HEAD');
+      const status = inside('status', '--porcelain');
+      Object.assign(worktree, {
+        branch: branch.code === 0 ? branch.out.trim() : null,
+        head: head.code === 0 ? head.out.trim() : null,
+        clean: status.code === 0 ? status.out.trim() === '' : null,
+      });
+      const where = realOrRaw(kept.worktree);
+      occupied = snap.sessions.some((session) => session['state'] !== 'closed' && !session['unmanaged']
+        && [session['worktree'], ...entries.filter((line) => line['event'] === 'assigned' && line['sessionId'] === session['sessionId']).map((line) => line['worktree'])]
+          .some((path) => typeof path === 'string' && realOrRaw(path) === where));
+    }
+  }
+  const event = readLastChangeEvent(ctx, project, change);
+  const reasons = judgeFix({ change: facts, session: kept, worktree, occupied, event });
+  if (reasons.length > 0) {
+    if (json) printJson({ ok: false, reasons });
+    else {
+      err('Fix refused:\n');
+      for (const reason of reasons) err(display`  - ${reason}: ${fixAdvice(reason)}\n`);
+    }
+    return 1;
+  }
+
+  let trace = null;
+  const jobId = jobIdOf(event?.url);
+  if (jobId && forge.forge === 'glab') {
+    const traced = execute(ctx, ['glab', 'api', '--hostname', host, `projects/${encodeURIComponent(project)}/jobs/${jobId}/trace`], { timeoutMs: 60_000 });
+    if (traced.code === 0) trace = traceTail(traced.out, { homeDir: ctx.home });
+    else warn('the trace of the red job could not be read: the brief points to the job link');
+  }
+  const { name, slug } = fixName({ change, sha: facts.sha });
+  const brief = fixBrief({
+    project, change, sha: facts.sha, branch: facts.branch, target: facts.target, worktree: kept.worktree, url: facts.url, job: event?.job, jobUrl: event?.url, trace,
+  });
+  if (dryRun) {
+    if (json) printJson({ ok: true, dryRun: true, name, worktree: kept.worktree, brief });
+    else out(display`Dry run: nothing written, nothing launched. Would start the session "${name}" (tier standard) in ${kept.worktree}.\n${brief}\n`);
+    return 0;
+  }
+  const plan = snap.sessions.find((session) => session['sessionId'] === kept.sessionId)?.['plan'];
+  if (!plan) throw new Refusal('plan-unknown', 'the plan of the stopped session is unknown: start a session by hand');
+  const folder = join(stateRoot({ ...process.env, HOME: ctx.home }), 'corrections');
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  // The folder is a real folder of this tool, closed to others; the brief is a NEW file under a name that cannot be guessed, created
+  // with O_EXCL (a link or a file that was put there is never written through).
+  if (!lstatSync(folder).isDirectory()) throw new Refusal('state-unsafe', `${folder} is not a folder`);
+  chmodSync(folder, 0o700);
+  const file = join(folder, `${slug}-${randomBytes(6).toString('hex')}.md`);
+  writeFileSync(file, brief, { mode: 0o600, flag: 'wx' });
+  return cmdLaunch(ctx, { name, plan, worktree: kept.worktree, tier: 'standard', 'prompt-file': file, confirm: true, json, harness: values.harness });
+}
+
+// ---------------------------------------------------------------------------------------------
 // close-after-merge
 
 function cmdCloseAfterMerge(ctx, values) {
@@ -2247,12 +2819,26 @@ const COMMANDS = {
       ...COMMON,
       name: { type: 'string' }, plan: { type: 'string' }, worktree: { type: 'string' }, tier: { type: 'string' }, 'prompt-file': { type: 'string' },
       'add-dir': { type: 'string', multiple: true }, 'permission-mode': { type: 'string' }, confirm: { type: 'boolean' }, json: { type: 'boolean' },
-      'harness-option': { type: 'string', multiple: true },
+      'harness-option': { type: 'string', multiple: true }, proposal: { type: 'string' },
     },
     run: cmdLaunch,
   },
+  propose: {
+    options: {
+      ...COMMON,
+      name: { type: 'string' }, plan: { type: 'string' }, worktree: { type: 'string' }, tier: { type: 'string' }, 'prompt-file': { type: 'string' },
+      'add-dir': { type: 'string', multiple: true }, 'permission-mode': { type: 'string' }, confirm: { type: 'boolean' }, json: { type: 'boolean' },
+      'harness-option': { type: 'string', multiple: true }, proposal: { type: 'string' },
+    },
+    run: cmdPropose,
+  },
+  withdraw: { options: { ...COMMON, proposal: { type: 'string' }, json: { type: 'boolean' } }, run: cmdWithdraw },
   orchestrator: { options: { ...COMMON, set: { type: 'boolean' }, name: { type: 'string' }, json: { type: 'boolean' } }, run: cmdOrchestrator },
-  verdict: { options: { ...COMMON, name: { type: 'string' }, closable: { type: 'boolean' }, remaining: { type: 'boolean' } }, run: cmdVerdict },
+  verdict: {
+    options: { ...COMMON, name: { type: 'string' }, closable: { type: 'boolean' }, remaining: { type: 'boolean' }, pushed: { type: 'boolean' } },
+    run: cmdVerdict,
+  },
+  assign: { options: { ...COMMON, name: { type: 'string' }, worktree: { type: 'string' }, branch: { type: 'string' } }, run: cmdAssign },
   report: { options: { ...COMMON, file: { type: 'string' }, json: { type: 'boolean' }, name: { type: 'string' }, from: { type: 'string' } }, run: cmdReport },
   reply: { options: { ...COMMON, name: { type: 'string' }, file: { type: 'string' }, json: { type: 'boolean' } }, run: cmdReply },
   write: { options: { ...COMMON, name: { type: 'string' }, file: { type: 'string' }, wait: { type: 'boolean' }, json: { type: 'boolean' } }, run: cmdWrite },
@@ -2266,10 +2852,14 @@ const COMMANDS = {
   close: {
     options: {
       ...COMMON, 'session-id': { type: 'string' }, check: { type: 'boolean' }, json: { type: 'boolean' }, base: { type: 'string' }, forge: { type: 'string' },
+      'work-pushed': { type: 'boolean' }, 'relieved-by': { type: 'string' }, force: { type: 'boolean' }, reason: { type: 'string' },
     },
     positionals: 1,
     run: cmdClose,
   },
+  'close-batch': { options: { ...COMMON, confirm: { type: 'boolean' }, json: { type: 'boolean' } }, run: cmdCloseBatch },
+  'forced-closures': { options: { ...COMMON, since: { type: 'string' }, json: { type: 'boolean' } }, run: cmdForcedClosures },
+  fix: { options: { ...COMMON, change: { type: 'string' }, repo: { type: 'string' }, 'dry-run': { type: 'boolean' }, json: { type: 'boolean' } }, run: cmdFix },
   'close-and-clean': {
     options: {
       ...COMMON, 'session-id': { type: 'string' }, confirm: { type: 'boolean' }, json: { type: 'boolean' }, base: { type: 'string' }, forge: { type: 'string' },

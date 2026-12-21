@@ -6,7 +6,11 @@
 // It is started in the background; it ENDS at its first batch, and its output wakes the orchestrator, which starts it
 // again. Output, one batch in one write, in this order:
 //   WATCHER <project> !<change> <verdict> <sha8 | cause | -> <url | ->   a verdict of the forge watcher, for the orchestrator
-//   MERGED <project> !<change> <sha8>   instead of WATCHER when an approved change was merged
+//   MERGED <project> !<change> <sha8>   instead of WATCHER when an approved change was merged; said ONCE per change, ever
+//   REPORT <name> verdict=<verdict>[ change=<project>!<number>][ sha=<sha8>][ integration=<old8>..<merge8>][ detail=<path>]
+//                                        a report that a session wrote for the orchestrator (registry `report` line); when it names a
+//                                        range of commits, the `diff --stat` of that range follows (see below)
+//   CLOSE-REFUSED <name> \u2014 <reason>, ...                              the closure of a session on a `pushed` verdict was refused
 //   OPENED <name>                                                        a session that appeared in the harness list
 //   CLOSED <name>                                                        a session that disappeared from the harness list
 //   QUESTION <name> \u2014 <header>                                       a session asks its human and nobody answered yet
@@ -38,9 +42,27 @@
 // registry closed less than 60 seconds ago; a verdict for another subscriber than the orchestrator. A registry that
 // cannot be read keeps every verdict, with a warning.
 //
-// A session finishing work or becoming idle while still listed does not trigger a batch. Direct session messages,
-// registry `report` entries, and `closable` verdicts do not trigger one either. Expect a worker's report through the
-// direct message channel. Without a retained watcher verdict or list change, the background monitor keeps waiting.
+// A session finishing work or becoming idle while still listed does not trigger a batch. Direct session messages
+// and `closable` verdicts do not trigger one either. Without a retained line, the background monitor keeps waiting.
+//
+// REPORT: only a `report` line whose `to` is a name the orchestrator bore (a report to a launcher is not for it), written in the
+// last 24 hours, once per report (key: session id and time of the line, kept in `batches.jsonl`). The fields are the ones the
+// registry line carries, in a fixed order; a missing field is left out and a value outside its table is dropped with a warning.
+// The range is the integration `{ old, merge }` when there is one, else the change at its SHA (the merge base of the base branch of
+// the repository, `baseBranch` of `.orchestrator/repository.json` (default `main`), then the SHA); it is read with git in the worktree
+// of the session. Then `  diff --stat:` and one line per file indented by four spaces (the first 40 files, then
+// `\u2026 and <n> more file(s)`, then the totals line), or `  diff --stat: unavailable` when the range cannot be read.
+//
+// Closure on a `pushed` verdict: when the newest verdict of an open session that the orchestrator launched (its `launcherSessionId`
+// is in the lineage of the orchestrator) is `pushed`, recorded by that session within the last 24 hours and not older than a `closed`
+// line, the monitor runs `sessions.mjs close <name> --session-id <id> --work-pushed --json`. That close stops the session and deletes
+// nothing, and its own guards (clean worktree, every commit on the remote) decide. The attempt is reserved BEFORE it runs, by `mkdir` of
+// `monitor/closures/<sha256 of "<session id>|<ts of the verdict line>">`: two monitors, or a replay, never run it twice for one verdict.
+// A success prints nothing. A refusal for transient reasons only (`session-active`, `state-unreadable`, `facts-unreadable`: the session is
+// still finishing its turn) does not consume the closure: it is tried again every 30 seconds for 10 minutes after the first try, with no
+// line (the state is `monitor/closures/<hash>.retry`). A durable refusal, or the end of the 10 minutes, prints one `CLOSE-REFUSED` line,
+// once. A session that worked again since the verdict (a `working` or `blocked` state line, or a report, newer than it) is not closed.
+// A registry with a line that cannot be read closes nothing. Only `pushed` closes: a report, even a clean one, never does.
 //
 // State (see lib/state-dir.mjs; the folder 0700, the files 0600)
 //   monitor/cursor.json     replaced   where the last pass stopped. With no valid cursor, the monitor starts at the end
@@ -48,6 +70,8 @@
 //                                      prints nothing for that baseline (the messages sources replay the last 24 hours, once
 //                                      each). An invalid cursor gives a warning. It also holds the position in the questions
 //                                      file and in the thread, and the deliveries being tried.
+//   monitor/closures/<hash> created    one empty folder per closure that was tried and is consumed (the reservation)
+//   monitor/closures/<hash>.retry  replaced  `{ first, last }`: a closure waiting for a retry (its folder is released meanwhile)
 //   monitor/batches.jsonl   appended   one line per batch: { ts, emitted, retained, dropped, seen? } (counts by cause; `seen`: the
 //                                      keys of the messages entries that the batch printed)
 //
@@ -61,24 +85,28 @@
 // Exit codes: 0, 2 for a usage error (`monitor: <message>` on stderr, nothing on stdout, nothing written).
 // MAGCC_MONITOR_TEST_POLL_MS shortens the pause between two passes and the time between two reads of the list (judges).
 // MAGCC_MONITOR_TEST_NOW (an ISO instant) is the clock of the messages sources; MAGCC_MONITOR_TEST_DELIVER (a program) is run as
-// `<program> --id <id> --json` in place of `sessions.mjs deliver --id <id> --json` (judges).
+// `<program> --id <id> --json` in place of `sessions.mjs deliver --id <id> --json` (judges). MAGCC_MONITOR_TEST_CLOSE (a program) is run
+// as `<program> close <name> --session-id <id> --work-pushed --json` in place of `sessions.mjs` (judges).
 
 import { spawnSync } from 'node:child_process';
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+import { readRepositoryConfig } from './lib/forge-config-io.mjs';
 import { appendJsonLine, replaceFile, sayOnce } from './lib/forge-watch-io.mjs';
 import { adapterFor } from './lib/harness/index.mjs';
 import { readContext } from './lib/harness/claude-code-transcript.mjs';
 import {
-  TIMING, UsageError, batchLines, batchRecord, contextLine, cursorText, decideQuestions, decideSession, decideThreadLine, decideWatcher,
-  deliveryDue, deliveryExpired, deliveryFailed, deliveryOutcome, newCursor, pendingDelivery, readCursor, readOptions, registryView, seenKeys,
-  sessionEvents, tally,
+  CLOSE_RETRY, TIMING, UsageError, batchLines, batchRecord, closeArgv, closeKind, closeOutcome, closureReservation, contextLine, cursorText, decideClosures, decideQuestions,
+  decideReports, decideSession, decideThreadLine, decideWatcher, deliveryDue, deliveryExpired, deliveryFailed, deliveryOutcome, diffStatLines,
+  newCursor, pendingDelivery, readCursor, readOptions, registryView, seenKeys, sessionEvents, tally,
 } from './lib/monitor-core.mjs';
 import { parseLines } from './lib/questions-core.mjs';
+import { chooseBase } from './lib/provision-core.mjs';
 import { journalPath, parseJournal } from './lib/sessions-core.mjs';
 import { statePaths } from './lib/state-dir.mjs';
 import { readSince, threadPaths } from './lib/thread-io.mjs';
@@ -88,7 +116,7 @@ import { readSince, threadPaths } from './lib/thread-io.mjs';
 
 const {
   MAGCC_STATE_DIR, XDG_STATE_HOME, HOME, MAGCC_SESSIONS_DIR, MAGCC_SESSIONS_HARNESS_BIN, MAGCC_MONITOR_TEST_POLL_MS: TEST_POLL,
-  MAGCC_MONITOR_TEST_NOW: TEST_NOW, MAGCC_MONITOR_TEST_DELIVER: TEST_DELIVER,
+  MAGCC_MONITOR_TEST_NOW: TEST_NOW, MAGCC_MONITOR_TEST_DELIVER: TEST_DELIVER, MAGCC_MONITOR_TEST_CLOSE: TEST_CLOSE,
 } = process.env;
 const { now: clock } = Date;
 /** The clock of the messages sources: MAGCC_MONITOR_TEST_NOW when it is a valid instant (judges), else the real one. */
@@ -104,9 +132,9 @@ const shown = (value) => String(value).replace(new RegExp('[\\u0000-\\u001f\\u00
 // ---------------------------------------------------------------------------------------------
 // Sub-processes: ONE call point, an argument list, never a shell.
 
-function execute(argv) {
+function execute(argv, { timeout = 60_000 } = {}) {
   const [program, ...args] = argv;
-  const r = spawnSync(program, args, { encoding: 'utf8', timeout: 60_000, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  const r = spawnSync(program, args, { encoding: 'utf8', timeout, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
   return { code: r.status ?? -1, out: r.stdout ?? '' };
 }
 
@@ -189,6 +217,44 @@ function readTail(file, max, warn) {
   } finally {
     closeSync(fd);
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The range of a report: read with git, in the worktree of the session
+
+const BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+const HEX_RE = /^[0-9a-f]{7,64}$/;
+
+/** The standard output of a git call in a folder, `null` when it fails. */
+function gitText(dir, args) {
+  const r = execute(['git', '-C', dir, ...args], { timeout: 30_000 });
+  return r.code === 0 ? r.out : null;
+}
+
+/** The base branch of a repository: `baseBranch` of its repository file, else `main`; `null` when the file is broken or the name unsafe. */
+function baseBranchOf(repo) {
+  const { config, error } = readRepositoryConfig(repo);
+  if (error !== undefined) return null;
+  const { base } = chooseBase({ configured: config['baseBranch'] });
+  return BRANCH_RE.test(base) ? base : null;
+}
+
+/**
+ * The text of `git diff --stat` for the range of a report, `null` when it cannot be read (no worktree, no commit, no base branch).
+ * An integration is the diff between its two commits; a change at its SHA is the diff from the merge base of the base branch to the SHA.
+ */
+function readDiffStat(range, launch) {
+  const dir = [launch?.['worktree'], launch?.['repo']].find((path) => typeof path === 'string' && isAbsolute(path));
+  if (dir === undefined) return null;
+  const stat = (from, to) => gitText(dir, ['diff', '--no-color', '--no-ext-diff', '--stat=160', from, to, '--']);
+  if (range['kind'] === 'integration') return stat(range['old'], range['merge']);
+  const base = baseBranchOf(typeof launch['repo'] === 'string' && isAbsolute(launch['repo']) ? launch['repo'] : dir);
+  if (base === null) return null;
+  for (const candidate of [`origin/${base}`, base]) {
+    const found = gitText(dir, ['merge-base', candidate, range['head']])?.trim();
+    if (found && HEX_RE.test(found)) return stat(found, range['head']);
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -336,6 +402,116 @@ async function main(argv) {
     }
   };
 
+  /** One try of the closure of the work of a session: the program that the judges give, else `sessions.mjs close ... --work-pushed`. */
+  const tryClosure = (candidate) => {
+    const argv0 = TEST_CLOSE ? [TEST_CLOSE, ...closeArgv(candidate)] : [process.execPath, SESSIONS_SCRIPT, ...closeArgv(candidate)];
+    return execute(argv0, { timeout: 120_000 });
+  };
+
+  /**
+   * Keeps a decision that a source claimed: its key is printed once, here and in every later batch.
+   * `false` when it was claimed before.
+   */
+  const keep = (decision) => {
+    const printed = knownKeys();
+    if (typeof decision['key'] === 'string') {
+      if (printed.has(decision['key'])) return false;
+      printed.add(decision['key']);
+    }
+    tally(retained, decision['cause']);
+    kept.push(decision);
+    return true;
+  };
+
+  /**
+   * The registry as a source: the reports addressed to the orchestrator (REPORT and its `diff --stat`), and the closure of the sessions
+   * whose newest verdict is `pushed`. Read when the file changed since the last pass, or while a closure waits for a retry. A closure is
+   * RESERVED (a folder, made by `mkdir`, named after the hash of the session and the time of its verdict) before it runs, so that two
+   * monitors never run it twice; a registry with a line that cannot be read closes nothing.
+   *
+   * A refusal for transient reasons only (the session is still finishing its turn) does not consume the closure: the reservation is
+   * released and `<hash>.retry` (`{ first, last }`, in milliseconds) says when it was first tried and last tried. It is tried again
+   * every `CLOSE_RETRY.everyMs` for `CLOSE_RETRY.maxMs` after the first try, with no line; a success, a durable refusal or the end of
+   * that time consumes the closure, and the refusals say one line.
+   */
+  let registryStamp = null;
+  const closuresFolder = join(dirname(paths.batches), 'closures');
+  const retryFileOf = (hash) => join(closuresFolder, `${hash}.retry`);
+  const retryFiles = () => {
+    try {
+      return readdirSync(closuresFolder).filter((file) => file.endsWith('.retry'));
+    } catch {
+      return [];
+    }
+  };
+  const readRetry = (file) => {
+    try {
+      const value = JSON.parse(readFileSync(file, 'utf8'));
+      return Number.isFinite(value?.first) && Number.isFinite(value?.last) ? { first: value.first, last: value.last } : null;
+    } catch {
+      return null;
+    }
+  };
+  const takeRegistry = () => {
+    let stamp = null;
+    try {
+      const info = statSync(registryFile);
+      stamp = `${info.size}:${info.mtimeMs}`;
+    } catch { /* No registry: read below, which says nothing for a missing file. */ }
+    if (stamp !== null && stamp === registryStamp && retryFiles().length === 0) return;
+    const text = readTextOrNull(registryFile, warn);
+    registryStamp = stamp;
+    if (text === null) return;
+    const { entries, warnings } = parseJournal(text);
+    warn(warnings);
+    const nowMs = messageClock();
+    const reports = decideReports({ entries, nowMs, seen: knownKeys() });
+    warn(reports.warnings);
+    for (const decision of reports.decisions) {
+      const { range, launch, ...item } = decision;
+      if (!knownKeys().has(item['key'])) {
+        const stat = range === null ? undefined : readDiffStat(range, launch);
+        keep({ ...item, lines: [item['line'], ...(stat === undefined ? [] : diffStatLines(stat))] });
+      }
+    }
+    if (warnings.length > 0) return;
+    const { candidates, warnings: closureWarnings } = decideClosures({ entries, nowMs });
+    warn(closureWarnings);
+    const waiting = new Set();
+    for (const candidate of candidates) {
+      const hash = createHash('sha256').update(closureReservation(candidate)).digest('hex');
+      const retry = readRetry(retryFileOf(hash));
+      if (retry !== null) waiting.add(hash);
+      if (retry !== null && nowMs - retry.last < CLOSE_RETRY.everyMs) continue;
+      try {
+        mkdirSync(closuresFolder, { recursive: true, mode: 0o700 });
+        mkdirSync(join(closuresFolder, hash), { mode: 0o700 });
+      } catch (error) {
+        if (error['code'] !== 'EEXIST') warn([`warning: the closure of ${shown(candidate['name'])} cannot be reserved (${shown(error['code'] ?? error['message'])}), not run`]);
+        continue;
+      }
+      const result = tryClosure(candidate);
+      const first = retry?.first ?? nowMs;
+      if (closeKind(result) === 'transient' && nowMs - first < CLOSE_RETRY.maxMs) {
+        // Not yet: the closure is not consumed. The retry state is written before the reservation is released.
+        try {
+          writeFileSync(retryFileOf(hash), `${JSON.stringify({ first, last: nowMs })}\n`, { mode: 0o600 });
+          rmSync(join(closuresFolder, hash), { recursive: true });
+          waiting.add(hash);
+        } catch (error) {
+          warn([`warning: the closure of ${shown(candidate['name'])} cannot be kept for a retry (${shown(error['code'] ?? error['message'])}), not run again`]);
+        }
+        continue;
+      }
+      rmSync(retryFileOf(hash), { force: true });
+      waiting.delete(hash);
+      const refusal = closeOutcome(candidate, result);
+      if (refusal !== null) keep(refusal);
+    }
+    // A retry of a session that is no longer a candidate (closed meanwhile, a newer verdict) has nothing left to wait for.
+    for (const file of retryFiles()) if (!waiting.has(file.slice(0, -'.retry'.length))) rmSync(join(closuresFolder, file), { force: true });
+  };
+
   /** Prints the batch (when there are lines), records it, and saves the cursor. */
   const flush = async (nowMs) => {
     const lines = batchLines(kept);
@@ -375,6 +551,7 @@ async function main(argv) {
     if (once) {
       // The watcher and the list are only armed; the messages sources replay the last 24 hours, once each.
       takeMessages();
+      takeRegistry();
       await flush(clock());
       return 0;
     }
@@ -409,11 +586,16 @@ async function main(argv) {
       }
       for (const event of events) decisions.push(decideSession(event, view, nowMs));
       for (const decision of decisions) {
-        tally(decision['keep'] ? retained : dropped, decision['cause']);
-        if (decision['keep']) kept.push(decision);
+        if (decision['keep']) {
+          // A merge is said once per change (MERGED carries a key): the same line again, in this pass or a later one, is left out.
+          if (!keep(decision)) tally(dropped, `${decision['cause']}.already-said`);
+        } else {
+          tally(dropped, decision['cause']);
+        }
       }
     }
     takeMessages();
+    takeRegistry();
     if (kept.length > 0 && dueMs === null) dueMs = nowMs + windowMs;
 
     const printing = once || (dueMs !== null && nowMs >= dueMs);

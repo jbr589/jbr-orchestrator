@@ -7,6 +7,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21
+
+jbr-orchestrator 0.10.0 compiles with `@jbr589/magcc` 0.4.1. It adds the life cycle of the sessions (proposals,
+`verdict --pushed`, `assign`, the `close` options, `close-batch`, `fix --change`) and the complete monitor (`REPORT`, `MERGED`
+once, closure on a `pushed` verdict).
+
+### Added
+
+- Life cycle of the sessions (`scripts/sessions.mjs`). `propose` freezes a launch as a proposal under
+  `<state folder>/proposals/` (the exact prompt, a record, a lock) and launches nothing; `launch --proposal <id> --confirm`
+  replays the guards of `launch` at the go and launches the frozen prompt; `withdraw --proposal <id>` retires a pending
+  proposal. `verdict --pushed` records that the work is pushed and a merge is pending. `assign` records a worktree or a
+  branch of a session, which `close` then judges too.
+- `close` options that stop a session and delete nothing: `--work-pushed` (clean worktree, every commit on the remote,
+  whatever the plan, the change or the verdict), `--relieved-by <next>` (a handover to a live session on the same plan, on a
+  fresh `closable` verdict) and `--force --reason <text>`, which lifts only `worktree-dirty`, `other-work-not-integrated` and
+  `attribution-doubtful` and writes a `close-forced` line before the `closed` line. The `closed` line records `mode`,
+  `branch`, `sha` and `left`.
+- `forced-closures [--since <date>]` lists the forced closures. `close-batch [--confirm]` judges every open session with the
+  guard of `close` and, with `--confirm`, stops the closable ones. `fix --change <n> [--repo] [--dry-run]` sends a red
+  pipeline back to the worktree that `close --work-pushed` left on the branch of the change, as a correction session with a
+  brief that carries the cleaned tail of the failing job.
+- The `report` line of the journal carries the fields of the report (`verdict`, `change`, `sha`, `integration`).
+- monitor: a `REPORT` line when a session reports to the orchestrator, with the bounded `diff --stat` of the integration range (or of the change at its
+  SHA); `diff --stat: unavailable` when the range cannot be read. `reportRange` and `boundDiffStat` are exported by `monitor-core`.
+- monitor: closure of a session on a `pushed` verdict (`sessions.mjs close --work-pushed`), reserved by `mkdir` under `monitor/closures/` so that it runs
+  once per verdict, with a `CLOSE-REFUSED` line when a guard refuses. A refusal for transient reasons only (`session-active`,
+  `state-unreadable`, `facts-unreadable`) is tried again every 30 seconds for 10 minutes, with no line; a session that worked
+  again since its verdict (a newer `working` or `blocked` state line, or a report) is not closed.
+- `docs/getting-started.md`: a guide from a clean workstation to a first orchestrated session on a repository that
+  is not the tool's (installation, harnesses, the four configuration files, forge checklist, forge watcher, monitor,
+  and what the repository does not provide).
+
+### Changed
+
+- `verdict` writes the `working` or `blocked` state of an acting session before its own line. `close --check --force` names the refusals that the force
+  would lift (`lifted`). `fix` passes `--harness` to the launch, writes its brief as a new `O_EXCL` file with an unguessable name in a
+  folder forced to 0700, fences the job trace with a fence that the trace cannot close, and refuses `session-not-found` when the stop
+  line has no session id. The take-over of a stale proposal lock is atomic.
+- monitor: `MERGED` is printed once per change, also across batches and restarts. A `report` entry of the registry now starts a batch.
+- README: corrected the compiler version (0.4.1) and the number of hooks (13), the harness adapters of `launch`,
+  and the lists of scripts, documents and `sessions.mjs` commands; added a link to the getting-started guide.
+
 ## [0.9.1] - 2026-12-21
 
 jbr-orchestrator 0.9.1 compiles with `@jbr589/magcc` 0.4.1. It lets `sessions launch --confirm` provision
