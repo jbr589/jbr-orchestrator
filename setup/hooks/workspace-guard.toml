@@ -4,6 +4,8 @@ event       = "pre-tool"
 match       = ["shell", "enter-worktree"]
 impl        = "impl/workspace-guard.mjs"
 contract    = "block-on-exit-2"
+# A guard that cannot run (missing script, crash, timeout) blocks too, instead of letting the action through.
+on_failure  = "block"
 # Claude Code only. The two other targets are left out because what this guard needs there is
 # not proven: (1) the payload shape, i.e. that a shell command reaches the hook body in a
 # `command` field. On opencode the emitted wrapper only forwards a file path, so a shell command

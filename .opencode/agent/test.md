@@ -4,11 +4,11 @@ mode: subagent
 model: github-copilot/claude-sonnet-4.5
 permission:
   write:
-    "test/**": allow
     "*": deny
+    "test/**": allow
   edit:
-    "test/**": allow
     "*": deny
+    "test/**": allow
 ---
 <!-- Generated from setup/agents/test.md — do not edit by hand. -->
 

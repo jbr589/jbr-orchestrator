@@ -72,7 +72,7 @@
 //                  close-and-clean <name>: closable | done | refused | partial
 //                  reasons: <reason>, <reason>                      (only when there is a reason)
 //                  not judged: change-open, change-not-merged (no forge)     (--forge none, closable or done)
-//                  cost: <seconds> s, $<4 decimals>[ (lower bound)]          (only once the cost was read)
+//                  cost: <seconds> s, $<4 decimals>[ (lower bound[: no price for <model, ...>])]          (only once the cost was read)
 //                  <planned|done|remaining>: stop <ref>                      (only when the session lives)
 //                  <planned|done|remaining>: worktree-remove <worktree>
 //                  <planned|done|remaining>: branch-d <branch>
@@ -1434,7 +1434,7 @@ describe('close-and-clean: the cost', () => {
     const c = makeWorld({ model: 'model-without-a-price-9' });
     const r = clean(c, { json: false });
     assert.equal(r.code, 0);
-    assert.ok(shownLines(r).includes('cost: 5 s, $0.0000 (lower bound)'), r.out);
+    assert.ok(shownLines(r).includes('cost: 5 s, $0.0000 (lower bound: no price for model-without-a-price-9)'), r.out);
   });
 });
 

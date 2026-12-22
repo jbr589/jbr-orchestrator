@@ -38,7 +38,7 @@
 //                models:   <ids sorted, ", ">  or `-` when there is no call
 //                tokens:   input <n>, output <n>, cache read <n>, cache written <n>     plain integers, no grouping
 //                cost:     $<4 decimals> (API-equivalent price, prices as of <as_of>)
-//                          or ($<..> (lower bound, API-equivalent price, prices as of <as_of>)
+//                          or ($<..> (lower bound[: no price for <model, ...>], API-equivalent price, prices as of <as_of>)
 //              each line after the first is two spaces, the label padded to 10 characters, the value
 //   --json     two-space indented JSON and a final line break:
 //              { id, startedAt, endedAt, durationMs, calls,
@@ -317,7 +317,12 @@ describe('renderReport', () => {
   });
   it('says it when the cost is a lower bound', () => {
     const report = build([call('a', 'model-big', { input: 1_000_000 }), call('b', 'model-mystery', { input: 1 })]);
-    assert.equal(core.renderReport(report).split('\n')[5], '  cost:     $3.0000 (lower bound, API-equivalent price, prices as of 2026-12-01)');
+    assert.equal(core.renderReport(report).split('\n')[5], '  cost:     $3.0000 (lower bound: no price for model-mystery, API-equivalent price, prices as of 2026-12-01)');
+  });
+  it('keeps the plain lower bound when every model has a price but one of them lacks a kind of token', () => {
+    const half = core.parsePrices(JSON.stringify({ ...TABLE, models: { 'model-half': { input: 2, output: 10 } } })).prices;
+    const { report } = core.taskCost(task([call('a', 'model-half', { input: 1_000_000, cacheRead: 1 })]), half);
+    assert.equal(core.renderReport(report).split('\n')[5], '  cost:     $2.0000 (lower bound, API-equivalent price, prices as of 2026-12-01)');
   });
   it('shows a dash for a task without a call, and the seconds with at most three decimals', () => {
     const none = core.renderReport(core.taskCost(task([], { firstMs: T0, lastMs: T0 + 1234 }), prices()).report).split('\n');
@@ -444,7 +449,7 @@ describe('the command line: the report', () => {
     near(report['costUsd'], 3);
     assert.equal(report['models']['model-mystery']['costUsd'], null);
     const text = run([SID, '--prices', tablePath()]);
-    assert.match(text.out, /^ {2}cost: {5}\$3\.0000 \(lower bound, API-equivalent price, prices as of 2026-12-01\)$/m);
+    assert.match(text.out, /^ {2}cost: {5}\$3\.0000 \(lower bound: no price for model-mystery, API-equivalent price, prices as of 2026-12-01\)$/m);
   });
   it('uses the table of the tool when --prices is not given', () => {
     newHome();
@@ -571,6 +576,19 @@ describe('the table of prices of the tool', () => {
       for (const field of ['input', 'output', 'cacheRead']) {
         assert.ok(Number.isFinite(entry[field]) && entry[field] > 0, `${model}: ${field} is ${entry[field]}`);
       }
+    }
+  });
+  // Read on the public price page of the provider on 2026-12-22, dollars per million tokens.
+  it('prices a session that runs on a 5.6 model or on a Fable model', () => {
+    const { prices: table } = core.parsePrices(text);
+    const expected = {
+      'claude-fable-5-2': [8, 40, 0.2], 'claude-fable-5-1': [10, 50, 0.25], 'claude-fable-5': [10, 50, 1],
+      'claude-opus-5-6': [4, 20, 0.2], 'claude-sonnet-5-6': [2, 10, 0.1],
+    };
+    for (const [model, [input, output, cacheRead]] of Object.entries(expected)) {
+      const entry = core.resolvePrice(table, model);
+      assert.ok(entry, `no price for ${model}`);
+      assert.deepEqual([entry.input, entry.output, entry.cacheRead], [input, output, cacheRead], model);
     }
   });
   it('orders the prices of every model: cache read below input below output', () => {

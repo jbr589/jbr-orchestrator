@@ -5,6 +5,7 @@
 //   parsePrices(text)                                  -> { prices, warnings }   (throws an Error `prices: ...`)
 //   resolvePrice(prices, model)                        -> { id, input?, output?, cacheRead? } | null
 //   taskCost({ id, calls, firstMs, lastMs }, prices)   -> { report, warnings }
+//   lowerBoundText(models)                             -> 'lower bound', with the models that have no price
 //   renderReport(report)                               -> the text of the report, without a final line break
 //
 // The table of prices is a JSON file (the tool has no dependency, so no reader of another format):
@@ -188,12 +189,18 @@ export function taskCost(task, prices) {
 
 const line = (label, value) => `  ${`${label}:`.padEnd(10)}${value}`;
 
+/** `lower bound`, with the models that have no price at all: their cost is counted as 0, so the figure must name them. */
+export function lowerBoundText(models) {
+  const unpriced = Object.keys(models).filter((id) => models[id]['costUsd'] === null).sort();
+  return unpriced.length > 0 ? `lower bound: no price for ${unpriced.map(shown).join(', ')}` : 'lower bound';
+}
+
 /** The report in six fixed lines, without a final line break. */
 export function renderReport(report) {
   const seconds = String(Number((report['durationMs'] / 1000).toFixed(3)));
   const ids = Object.keys(report['models']).sort();
   const { tokens } = report;
-  const kind = report['lowerBound'] ? 'lower bound, API-equivalent price' : 'API-equivalent price';
+  const kind = report['lowerBound'] ? `${lowerBoundText(report['models'])}, API-equivalent price` : 'API-equivalent price';
   return [
     `Task cost for ${shown(report['id'])}`,
     line('duration', `${seconds} s`),

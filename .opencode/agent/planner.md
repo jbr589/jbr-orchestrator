@@ -4,11 +4,11 @@ mode: subagent
 model: github-copilot/claude-sonnet-4.5
 permission:
   write:
-    "docs/plans/**": allow
     "*": deny
+    "docs/plans/**": allow
   edit:
-    "docs/plans/**": allow
     "*": deny
+    "docs/plans/**": allow
 ---
 <!-- Generated from setup/agents/planner.md — do not edit by hand. -->
 

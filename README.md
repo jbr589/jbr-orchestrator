@@ -1,7 +1,7 @@
 # jbr-orchestrator
 
 A multi-agent orchestration setup, written once in `setup/` and compiled by
-[`@jbr589/magcc`](https://www.npmjs.com/package/@jbr589/magcc) 0.4.1 for Claude Code, opencode and
+[`@jbr589/magcc`](https://www.npmjs.com/package/@jbr589/magcc) 0.4.2 for Claude Code, opencode and
 pi.
 
 Everything in this repository is in English. This is a mirror repository: contributions are
@@ -39,8 +39,8 @@ harness exposes. The opencode output is compiled on `github-copilot` ids and the
 
 ## Requirements
 
-Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.4.1); nothing else
-is installed. jbr-orchestrator 0.10.0 compiles with `@jbr589/magcc` 0.4.1.
+Node 24 or later. The compiler is a pinned dev dependency (`@jbr589/magcc` 0.4.2); nothing else
+is installed. jbr-orchestrator 0.10.1 compiles with `@jbr589/magcc` 0.4.2.
 
 To actually use the compiled outputs you also need accounts for the providers they are wired to:
 opencode is compiled against the `github-copilot` provider (the ids of `[tiers.github-copilot]`
@@ -127,14 +127,15 @@ Taken from the `WARN` lines printed by `npm exec --no -- magcc build` on this se
 | Question records (`question-asked`, `question-answered`) | yes | no | no | `targets = ["claude-code"]` in both descriptors: the hooks read the payload of the question tool of that harness (`tool_input.questions`, `tool_response.answers`), a shape no other target shares. On opencode and pi no question is recorded, so `sessions.mjs questions` and the `QUESTION` lines of the monitor stay empty for their sessions. No WARN: the loss comes from the descriptors. |
 | Tmux window markers (`tab-state-working`, `tab-state-done`) | yes | no | no | `targets = ["claude-code"]` in both descriptors: only that target has a verified prompt-submit hook that runs in the environment of the pane that submits it. On opencode and pi no window is marked. No WARN: the loss comes from the descriptors. |
 | Reduced `plan-gate` coverage (`write` and `edit` only) | partial | no | no | Since magcc 0.4 a hook matcher can no longer name `MultiEdit` or `NotebookEdit`, so the gate covers the `write` and `edit` capabilities only; a `MultiEdit` or `NotebookEdit` call on `docs/plans/plan-*.md` is not blocked. No WARN: the loss comes from the compiler's matcher vocabulary. |
-| Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | yes | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`. |
+| Per-agent path scope (`planner` writes only `docs/plans/**`, `test` writes only `test/**`) | no | partial | no | WARN: "narrow path scope ... has no per-agent equivalent" for `planner` and `test` on Claude Code and on pi. opencode emits `permission` blocks in `.opencode/agent/planner.md` and `test.md`, which bind its editing tools only; WARN: "the shell, and the subagents this agent can launch, are not limited by it", and both agents keep the shell. |
 | Reasoning effort on agents | yes | no | yes | WARN: opencode "cannot express effort" for `architect`, `engineer`, `planner`, `reviewer`, `test`. |
 | Reasoning effort on commands | yes | no | no | WARN: opencode for `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover` and `manager`; pi "carries tier/effort with no equivalent in a prompt template" (for `manager`: "tier/effort/capabilities"). |
 | Model tier on commands | yes | yes | no | WARN on pi for `idea`, `overview`, `plan-action`, `plan-run`, `epic-run`, `ask-can-close`, `pipeline-run`, `sessions`, `handover`, `manager` (a pi command is a plain prompt template). |
 | Tool pre-approval on `/idea` (read and write), `/overview` (shell) and `/manager` (shell) | yes | no | no | opencode and pi warn that they cannot express these capabilities, for each of the three commands. `/ask-can-close`, `/sessions` and `/handover` use the harness's normal permission flow. |
 | Tier `deep` as a distinct model | yes | no | no | WARN: `deep` unavailable for `github-copilot` (opencode, three entities) and for `deepseek` (pi, `architect` and `planner`): both fall back to `standard`. |
 | Default value of the `mode` argument of `/plan-run`, `/epic-run` and `/pipeline-run` (`exec`) | no | no | yes | WARN: "default `exec` without positional equivalent", printed twice for each of the three commands. The emitted Claude Code and opencode commands read `$2`; the pi prompt reads `${2:-exec}`. On the first two the default is only stated in prose (`Mode: $2 (exec if omitted…)`); pass the mode explicitly to be safe. |
-| Read-only tool allowlist on `reviewer` and `scout` (read, search, shell) | yes | partial | yes | No write or edit tools; the shell is kept for observation, so read-only is not absolute. Claude Code emits `tools: Read, Grep, Glob, Bash` and pi `tools: read, grep, find, bash`. opencode emits `permission: write: deny, edit: deny` but WARN: opencode "cannot express capabilities" for `reviewer` and `scout`, so the rest of the allowlist is not enforced there. |
+| Read-only tool allowlist on `reviewer` and `scout` (read, search, shell) | yes | partial | yes | No write or edit tools; the shell is kept for observation, so read-only is not absolute. Claude Code emits `tools: Read, Grep, Glob, Bash` and pi `tools: read, grep, find, bash`. opencode denies the editing and web tools, and those that act on their own (subagents, scheduled commands, Code Mode, worktrees, sessions, browser), but WARN: opencode "cannot express capabilities" for `reviewer` and `scout`: MCP and plugin tools stay open there. |
+| Guard hooks that cannot run (`plan-gate`, `workspace-guard`) | block | no | no | `on_failure = "block"` in both descriptors: a missing script, a crash or a timeout blocks the call. Needs Claude Code 2.1.295 or later; an older version ignores the field and lets the call through. On opencode and pi the two hooks are not emitted. |
 
 What every target keeps: the seven agents with their instructions and tiers (see the table for `deep`), the ten commands,
 and the five guardrails (loaded through `CLAUDE.md`, `AGENTS.md` and `.pi/APPEND_SYSTEM.md`).
@@ -143,8 +144,8 @@ What the table means in practice:
 
 - **`test` can write outside `test/**` on Claude Code and pi.** The per-agent path scope is
   dropped there (see the table), so the agent keeps the write and edit tools of a normal agent;
-  only its instructions keep it under `test/**`. On opencode the scope is enforced by `permission`
-  blocks.
+  only its instructions keep it under `test/**`. On opencode the `permission` block holds its
+  editing tools to the scope, but not its shell. The same goes for `planner` and `docs/plans/**`.
 - **Without the hooks, the discipline rests on the text.** On opencode and pi, the plan-gate,
   the budget warning and the git guard are absent; the commands and guardrails say the same
   things, but nothing enforces them.
@@ -198,7 +199,7 @@ file by `plan-prompt-detect` (when you type the
 command) or `plan-skill-detect` (when an agent calls it). Both detectors also arm the marker for
 `/epic-run` (see Epics), so the plans written while an epic runs go through. The gate is
 fail-closed: a missing marker, an expired one or an internal error all block, and so does an empty
-or unreadable hook input.
+or unreadable hook input. With Claude Code 2.1.295 or later, a gate whose script is missing blocks too.
 
 **Escape hatch**, if you explicitly want to bypass it (a small edit of an existing plan, a plan
 run longer than 30 minutes): the block message gives the exact marker path. Remove any old marker,

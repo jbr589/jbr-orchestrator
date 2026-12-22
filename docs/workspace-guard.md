@@ -9,6 +9,10 @@ The hook is emitted for Claude Code only (`targets = ["claude-code"]` in
 `setup/hooks/workspace-guard.toml`). On opencode and pi the same discipline is carried by the
 `explicit-git-target` guardrail, as text, with nothing to enforce it.
 
+If the hook cannot run (its script is missing, it crashes or it times out), Claude Code 2.1.295 or
+later blocks the command (`on_failure = "block"`). An older version ignores that setting and lets the
+command through.
+
 ## Rules
 
 The first rule that blocks wins. Every block message names the way out.

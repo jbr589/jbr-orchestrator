@@ -43,7 +43,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/plan-gate.mjs\""
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/plan-gate.mjs\"",
+            "onFailure": "block"
           }
         ]
       },
@@ -70,7 +71,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/workspace-guard.mjs\""
+            "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/workspace-guard.mjs\"",
+            "onFailure": "block"
           }
         ]
       }

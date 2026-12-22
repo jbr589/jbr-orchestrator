@@ -7,6 +7,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-22
+
+jbr-orchestrator 0.10.1 compiles with `@jbr589/magcc` 0.4.2. It corrects guards that did less than the README said.
+
+### Security
+
+- Claude Code: `workspace-guard` and `plan-gate` now block when they cannot run (missing script, crash, timeout). Until now the
+  call went through. Needs Claude Code 2.1.295 or later; an older version ignores the setting. The wiring that
+  `sessions launch --confirm` writes in a third-party worktree carries it too; a worktree provisioned earlier keeps its
+  `.claude/settings.local.json`: delete that file, if you did not edit it, to get the new wiring at the next launch.
+- opencode: `reviewer` and `scout` lose the tools that their capabilities never listed (subagents, scheduled commands, web,
+  Code Mode, worktrees, sessions, browser, media generation and other tools that act). They keep the shell, for observation, which can still do
+  most of this.
+
+### Fixed
+
+- opencode: `planner` and `test` can write inside their scope (`docs/plans/**`, `test/**`) with the editing tools. The emitted
+  rules denied every path. The README said that opencode enforced the scope: it binds the editing tools only, not the shell
+  that both agents keep.
+- `task-cost` and `close-and-clean`: the table of prices knows the 5.6 models and the Fable models. A session that ran only on
+  Sonnet 5.6 cost `$0.0000`. Prices read on 2026-12-22.
+
+### Changed
+
+- `task-cost` and `close-and-clean` name, in the cost line, the models that have no price
+  (`lower bound: no price for <model>`).
+
 ## [0.10.0] - 2026-12-21
 
 jbr-orchestrator 0.10.0 compiles with `@jbr589/magcc` 0.4.1. It adds the life cycle of the sessions (proposals,

@@ -4,6 +4,8 @@ event       = "pre-tool"
 match       = ["write", "edit"]
 impl        = "impl/plan-gate.mjs"
 contract    = "block-on-exit-2"
+# A guard that cannot run (missing script, crash, timeout) blocks too, instead of letting the action through.
+on_failure  = "block"
 # Real runtime coupling the compiler cannot see: plan-gate only unlocks through the marker
 # dropped by plan-prompt-detect (user prompt) or plan-skill-detect (skill tool). Declared with
 # `requires`: a plan-gate emitted without them would block every plan write with no way out.

@@ -78,7 +78,9 @@ export function hookWiring(settingsText, scripts) {
           warnings.push(`a ${event} hook is dropped: its command does not run a provisioned script through ${PROJECT_DIR_VARIABLE}`);
           continue;
         }
-        entries.push({ type: 'command', command });
+        const { onFailure } = hook;
+        if (onFailure !== undefined && onFailure !== 'block') warnings.push(`a ${event} hook: onFailure ${JSON.stringify(onFailure)} is not "block": dropped`);
+        entries.push({ type: 'command', command, ...(onFailure === 'block' ? { onFailure } : {}) });
       }
       if (entries.length === 0) continue;
       const matcher = isObject(group) && typeof group['matcher'] === 'string' ? { matcher: group['matcher'] } : {};

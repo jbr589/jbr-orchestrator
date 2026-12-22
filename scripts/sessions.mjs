@@ -137,7 +137,7 @@ import { deliveryRecipients, deliveryText, openTargets } from './lib/message-cor
 import { parseLines, questionList } from './lib/questions-core.mjs';
 import { parseReport, reportRecipient, reportSummary, subscriptionFor } from './lib/report-core.mjs';
 import { scrub } from './lib/scrub-core.mjs';
-import { parsePrices, taskCost } from './lib/task-cost-core.mjs';
+import { lowerBoundText, parsePrices, taskCost } from './lib/task-cost-core.mjs';
 import { ID_RE as THREAD_ID_RE, ThreadRefusal, buildLine, reportKind } from './lib/thread-core.mjs';
 import { nextSessionNumber, orchestratorOf, resolveThreadSender, threadSessions } from './lib/thread-identity.mjs';
 import {
@@ -2040,7 +2040,7 @@ function worktreeShared(others, target, wt) {
   return false;
 }
 
-/** The cost of a session, `{ durationMs, costUsd, lowerBound }`, or `null` when its transcript or the table of prices cannot be read. */
+/** The cost of a session, `{ cost: { durationMs, costUsd, lowerBound }, bound }` (`bound`: the text of a lower bound), or `null` when its transcript or the table of prices cannot be read. */
 function sessionCost(sessionId) {
   if (typeof sessionId !== 'string' || sessionId === '') return null;
   let table;
@@ -2052,7 +2052,8 @@ function sessionCost(sessionId) {
   const read = readSession({ home: homedir(), sessionId });
   if (read === null) return null;
   const { report } = taskCost({ id: sessionId, calls: read.calls, firstMs: read.firstMs, lastMs: read.lastMs }, table.prices);
-  return { durationMs: report.durationMs, costUsd: report.costUsd, lowerBound: report.lowerBound };
+  const { durationMs, costUsd, lowerBound, models } = report;
+  return { cost: { durationMs, costUsd, lowerBound }, bound: lowerBoundText(models) };
 }
 
 /** Reads the list of the harness again until the session is gone or has ended, for at most `ctx.stopWaitMs`. An end that cannot be seen is not an end. */
@@ -2071,11 +2072,11 @@ function waitForStop(ctx, adapter, sessionId) {
 }
 
 /** The lines of the text of `close-and-clean`: eight at most. */
-function cleanLines({ name, headline, confirmed, reasons, cost, gestures, notJudged }) {
+function cleanLines({ name, headline, confirmed, reasons, cost, bound, gestures, notJudged }) {
   const lines = [display`close-and-clean ${name}: ${headline}`];
   if (reasons.length > 0) lines.push(`reasons: ${reasons.join(', ')}`);
   if (gestures.length > 0 && notJudged.length > 0) lines.push(`not judged: ${notJudged.join(', ')} (no forge)`);
-  if (cost) lines.push(`cost: ${Math.round(cost.durationMs / 1000)} s, $${cost.costUsd.toFixed(4)}${cost.lowerBound ? ' (lower bound)' : ''}`);
+  if (cost) lines.push(`cost: ${Math.round(cost.durationMs / 1000)} s, $${cost.costUsd.toFixed(4)}${cost.lowerBound ? ` (${bound})` : ''}`);
   for (const { gesture, target, done } of gestures) lines.push(display`${done ? 'done' : confirmed ? 'remaining' : 'planned'}: ${gesture} ${target}`);
   if (reasons.length > 0) lines.push(`${reasons[0]}: ${reasonAdvice(reasons[0])}`);
   else if (!confirmed) lines.push(display`to proceed: close-and-clean ${name} --confirm`);
@@ -2095,10 +2096,11 @@ function cmdCleanClose(ctx, values, positionals) {
   }
 
   let cost = null;
+  let bound = '';
   let gestures = [];
   let notJudged = [];
   const show = (headline, reasons) => {
-    const shown = { name, headline, confirmed: confirm, reasons, cost, gestures, notJudged };
+    const shown = { name, headline, confirmed: confirm, reasons, cost, bound, gestures, notJudged };
     if (json) printJson({ closable: reasons.length === 0, confirmed: confirm, reasons, cost, gestures, notJudged });
     else if (reasons.length === 0) out(`${cleanLines(shown).join('\n')}\n`);
     else err(`${cleanLines(shown).join('\n')}\n`);
@@ -2218,8 +2220,9 @@ function cmdCleanClose(ctx, values, positionals) {
   if (!guard.ok) return refuse(guard.reasons);
 
   // 3. The cost, read only once nothing else refuses.
-  cost = sessionCost(session['sessionId']);
-  if (cost === null) return refuse(['cost-unreadable']);
+  const priced = sessionCost(session['sessionId']);
+  if (priced === null) return refuse(['cost-unreadable']);
+  ({ cost, bound } = priced);
 
   // 4. The gestures: the stop when the session occupies the worktree (done and failed too), then the removal of the worktree and the deletion of the local branch.
   let stop = null;

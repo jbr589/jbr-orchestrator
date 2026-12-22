@@ -1629,7 +1629,8 @@ and replace the table for one run with `--prices <file>`. A field outside the ta
 `warning:`; a malformed price is ignored with a `warning:`.
 
 **A model with no price is never guessed.** The cost is computed on the models that are known, the
-result is marked `lowerBound: true` (the text says `lower bound`), and a `warning:` names the model.
+result is marked `lowerBound: true`, and a `warning:` names the model. The text names it too:
+`$0.0000 (lower bound: no price for <model>, ...)` is a missing price, not a free session.
 A transcript that cannot be read gives no result: exit `1`, with `task-cost: no readable transcript
 for session <id>`. Exit codes: `0` done, `1` not found or unreadable (a table that cannot be read
 included), `2` usage error. `--json` prints `id`, `startedAt`, `endedAt`, `durationMs`, `calls`,
